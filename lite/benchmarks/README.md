@@ -9,6 +9,16 @@ scope, repetitions and variant-selection rules. They do not qualify the
 current runtime. Negative results remain in the retained method notes and
 linked archive. Future raw outputs should be written under `build/`.
 
+## Measure the current runtime
+
+For fresh measurements of the public prepared-runtime API, use
+`make current-runtime-bench`, then `scripts/run_current_runtime_sweep.py` and
+`scripts/plot_current_runtime.py`. The [measurement protocol](../docs/current-runtime-measurements.md)
+specifies the matched native control, isolated resource lifetimes, full-buffer
+checks, 1 KiB–1 GiB grid and recorded per-size backend choices. This workflow
+uses new GPU measurements; the figure-reproduction targets below use historical
+inputs. Generated tables and plots are kept with the fresh run directory.
+
 ## Active harnesses
 
 | Directory | Purpose | Example build target |

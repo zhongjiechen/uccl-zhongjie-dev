@@ -230,6 +230,12 @@ shard-runtime-bench: $(BUILD)/uccl_lite_shard_runtime_bench
 $(BUILD)/uccl_lite_shard_runtime_bench: benchmarks/collectives/shard_runtime_bench.cu $(BUILD)/integration/libuccl_lite_nccl_prepared.so
 	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iintegration/nccl_lite/prepared -I$(NCCL_HOME)/include $(MPI_INC) $< -L$(BUILD)/integration -luccl_lite_nccl_prepared -Xlinker=-rpath=$(abspath $(BUILD)/integration) $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib -o $@
 
+# Fresh public-API holdout measurements, separately from prepare qualification.
+.PHONY: current-runtime-bench
+current-runtime-bench: $(BUILD)/uccl_lite_current_runtime_bench
+$(BUILD)/uccl_lite_current_runtime_bench: benchmarks/collectives/current_runtime_bench.cu src/runtime/qualification.cuh $(BUILD)/integration/libuccl_lite_nccl_prepared.so
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude -Isrc/runtime -Iintegration/nccl_lite/prepared -I$(NCCL_HOME)/include $(MPI_INC) $< -L$(BUILD)/integration -luccl_lite_nccl_prepared -Xlinker=-rpath=$(abspath $(BUILD)/integration) $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib -o $@
+
 # One explicit fabric variant for profiling and quota/chunk comparisons. Uses
 # the prepared runtime's unchanged oracle and the same three-round ABBA scope.
 .PHONY: shard-fabric-bench

@@ -287,6 +287,11 @@ $(BUILD)/uccl_lite_prepared_fabric_check: tests/collectives/prepared_fabric_chec
 shard-wait-check: $(BUILD)/uccl_lite_shard_wait_check
 $(BUILD)/uccl_lite_shard_wait_check: tests/collectives/shard_wait_check.cu include/uccl_lite/collectives/shard_device.cuh
 	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude $< -Xcompiler=-pthread -o $@
+
+.PHONY: bootstrap-strings-check
+bootstrap-strings-check: $(BUILD)/uccl_lite_bootstrap_strings_check
+$(BUILD)/uccl_lite_bootstrap_strings_check: tests/collectives/bootstrap_strings_check.cc include/uccl_lite/bootstrap/string_exchange.hpp
+	$(MPICXX) -O2 -std=c++17 $(IB_INC) -I$(CUDA_HOME)/include $< -L$(MSCCLPP_IB_BUILD)/lib -lmscclpp -Wl,-rpath,$(MSCCLPP_IB_BUILD)/lib -o $@
 .PHONY: nccl-tests-mpi
 NCCL_TESTS_HOME ?= $(HOME)/third_party/nccl-tests
 NCCL_TESTS_MPI_HOME ?= /usr/mpi/gcc/openmpi-4.1.7rc1

@@ -1,3 +1,4 @@
+#include "uccl_lite/bootstrap/string_exchange.hpp"
 #include "uccl_lite/collectives/placement.hpp"
 #include "uccl_lite/collectives/planned_distributed.hpp"
 #include "uccl_lite/collectives/shard_device.cuh"
@@ -308,17 +309,7 @@ class PlannedDistributedCollectives::Impl {
       if (*r.message) throw std::runtime_error(r.message);
   }
   std::vector<std::string> strings(std::string const& own) {
-    auto sizes = gather(own.size());
-    size_t width = *std::max_element(sizes.begin(), sizes.end());
-    if (!width || width > (1UL << 26))
-      throw std::invalid_argument("invalid shard metadata extent");
-    std::vector<char> data(width * ranks);
-    std::memcpy(data.data() + rank * width, own.data(), own.size());
-    control->allGather(data.data(), int(width));
-    std::vector<std::string> result;
-    for (int r = 0; r < ranks; ++r)
-      result.emplace_back(data.data() + r * width, sizes[r]);
-    return result;
+    return bootstrap::gatherStrings(*control, own);
   }
   size_t slot(int peer, unsigned channel) const {
     return size_t(peer) * options.channels + channel;
