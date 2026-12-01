@@ -127,6 +127,8 @@ struct Event {
 struct Entry {
   CollectiveRequest request;
   PreparedSelection core;
+  std::shared_ptr<ShardPlanCandidate const> shard;
+  ShardPlanOptions networkShards;
   bool correct = false, admitted = false, poolCorrect = false;
   std::vector<double> nativeSamples, dispatchSamples, poolNativeSamples,
       poolDispatchSamples;
@@ -200,7 +202,8 @@ struct State {
     for (auto const& entry : entries) {
       hierarchy |= entry.core.backend == RuntimeBackend::NetworkHierarchy;
       network |= entry.core.backend == RuntimeBackend::NetworkHierarchy ||
-                 entry.core.backend == RuntimeBackend::DirectExchange;
+                 entry.core.backend == RuntimeBackend::DirectExchange ||
+                 entry.core.backend == RuntimeBackend::PlannedDistributed;
     }
     if (network) {
       out << ';' << networkTransportIdentity();
@@ -377,6 +380,16 @@ struct State {
         result = peerTreeBackend(scalar, parents).create(c);
         break;
       }
+      case RuntimeBackend::PlannedPeer:
+        if (!e.shard)
+          throw std::logic_error("missing ABI executable shard plan");
+        result = plannedPeerBackend(*e.shard).create(c);
+        break;
+      case RuntimeBackend::PlannedDistributed:
+        if (!e.shard) throw std::logic_error("missing distributed shard plan");
+        result = plannedDistributedBackend(e.shard->workload, e.networkShards)
+                     .create(c);
+        break;
       case RuntimeBackend::DirectExchange:
         result = directExchangeBackend(scalar).create(c);
         break;
@@ -762,7 +775,7 @@ ncclResult_t ucclLiteNcclPrepare(ncclComm_t comm, ucclLiteUniqueId const* id,
     if (groupDepth || !comm || !id || !o || o->version != 1 ||
         o->structSize != sizeof(*o) || !o->nativeLibrary ||
         !o->configurationIdentity || !count || count > 1024 || !requests ||
-        (o->flags & ~63u))
+        (o->flags & ~255u))
       throw std::invalid_argument("invalid prepared NCCL ABI configuration");
     if (abortedPreparedProcess)
       throw std::logic_error(
@@ -828,6 +841,9 @@ ncclResult_t ucclLiteNcclPrepare(ncclComm_t comm, ucclLiteUniqueId const* id,
       options.allowPeerPacket = o->flags & UCCL_LITE_ALLOW_PEER_PACKET;
       options.allowNetwork = o->flags & UCCL_LITE_ALLOW_NETWORK;
       options.probeResources = o->flags & UCCL_LITE_PROBE_RESOURCES;
+      if (o->flags & UCCL_LITE_PEER_SHARDS_ONLY)
+        options.allowPeerDirect = options.allowPeerTree =
+            options.allowPeerPacket = false;
       if (o->hardwareProfile) options.hardwareProfile = o->hardwareProfile;
       {
         Internal scope;
@@ -839,7 +855,10 @@ ncclResult_t ucclLiteNcclPrepare(ncclComm_t comm, ucclLiteUniqueId const* id,
       coreContext.id = state->id();
       {
         Internal scope;
-        PreparedRuntime core(coreContext, options);
+        ShardPreparationOptions shards;
+        if (o->flags & UCCL_LITE_ALLOW_REASSOCIATE)
+          shards.reductionOrder = ReductionOrder::Reassociate;
+        PreparedRuntime core(coreContext, options, shards);
         std::vector<size_t> corePlans;
         for (size_t i = 0; i < count; ++i) {
           auto const& r = requests[i];
@@ -874,7 +893,13 @@ ncclResult_t ucclLiteNcclPrepare(ncclComm_t comm, ucclLiteUniqueId const* id,
           Entry e;
           e.request = request;
           e.core = core.selection(plan);
+          e.shard = core.shardPlan(plan);
+          e.networkShards = core.networkShardSelection(plan).selectedOptions;
           e.executorKey = std::to_string(int(e.core.backend));
+          if (e.shard)
+            e.executorKey += ":" + std::to_string(int(request.operation)) +
+                             ":" + std::to_string(request.count) + ":" +
+                             e.shard->plan.id;
           for (auto const& candidate : e.core.candidates)
             if (e.core.backend == RuntimeBackend::PeerTree &&
                 candidate.backend == RuntimeBackend::PeerTree)
@@ -885,7 +910,15 @@ ncclResult_t ucclLiteNcclPrepare(ncclComm_t comm, ucclLiteUniqueId const* id,
         for (size_t i = 0; i < state->entries.size(); ++i) {
           auto& entry = state->entries[i];
           entry.core = core.selection(corePlans[i]);
+          entry.shard = core.shardPlan(corePlans[i]);
+          entry.networkShards =
+              core.networkShardSelection(corePlans[i]).selectedOptions;
           entry.executorKey = std::to_string(int(entry.core.backend));
+          if (entry.shard)
+            entry.executorKey += ":" +
+                                 std::to_string(int(entry.request.operation)) +
+                                 ":" + std::to_string(entry.request.count) +
+                                 ":" + entry.shard->plan.id;
           for (auto const& candidate : entry.core.candidates)
             if (entry.core.backend == RuntimeBackend::PeerTree &&
                 candidate.backend == RuntimeBackend::PeerTree)

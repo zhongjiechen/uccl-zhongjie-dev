@@ -59,6 +59,22 @@ each consumer and records both the fixture hashes and the archive SHA-256.
 
 ## Regenerate the benchmark figures
 
+For a two-series UCCL Lite/NCCL redraw of all six documented collective testbeds,
+with 1 KiB–1 MiB latency and 1 MiB–1 GiB bus throughput, run:
+
+```sh
+make collective-comparison-figures
+```
+
+This uses Python/Matplotlib and the pinned Git object
+`e9d6f81314e844ec8d102b58795a3ab06b9d4ee9`. It runs no GPU benchmark. PNG, SVG,
+PDF, per-point CSV, source hashes and protocol notes are written to
+`build/collective-comparison-figures/`; start with `index.md` there. The redraw
+preserves the Markdown's recorded default/prior NCCL controls and their
+placement/timing caveats. It does not validate the current runtime or select
+new best variants. Tuned NCCL curves remain available in the original figures
+below.
+
 Download the [v1 evidence bundle](https://github.com/zhongjiechen/uccl-zhongjie-dev/releases/tag/lite-benchmarks-v1) to reproduce the historical
 results. It includes all 90 original measurement/provenance files, the 34
 published SVGs, the renderer sources, pinned Python dependencies and per-file

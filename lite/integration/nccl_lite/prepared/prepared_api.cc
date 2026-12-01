@@ -248,7 +248,7 @@ ncclResult_t ucclLiteAttach(ncclComm_t comm, ucclLiteUniqueId const* id,
     require(session && id && o, "null attach argument");
     require(o->structSize == sizeof(*o) && o->version == 1,
             "unsupported preparation options ABI");
-    require(!(o->flags & ~63u) && o->nativeLibrary && o->configurationIdentity,
+    require(!(o->flags & ~255u) && o->nativeLibrary && o->configurationIdentity,
             "invalid flags or missing native configuration");
     require(sessions.empty(),
             "only one attached session per process supported");
@@ -281,8 +281,14 @@ ncclResult_t ucclLiteAttach(ncclComm_t comm, ucclLiteUniqueId const* id,
     options.allowPeerPacket = o->flags & UCCL_LITE_ALLOW_PEER_PACKET;
     options.allowNetwork = o->flags & UCCL_LITE_ALLOW_NETWORK;
     options.probeResources = o->flags & UCCL_LITE_PROBE_RESOURCES;
+    if (o->flags & UCCL_LITE_PEER_SHARDS_ONLY)
+      options.allowPeerDirect = options.allowPeerTree =
+          options.allowPeerPacket = false;
     if (o->hardwareProfile) options.hardwareProfile = o->hardwareProfile;
-    auto prepared = std::make_unique<PreparedRuntime>(context, options);
+    ShardPreparationOptions shards;
+    if (o->flags & UCCL_LITE_ALLOW_REASSOCIATE)
+      shards.reductionOrder = ReductionOrder::Reassociate;
+    auto prepared = std::make_unique<PreparedRuntime>(context, options, shards);
     sessions.emplace(nextSession, Session{std::move(prepared), o->dtype});
     *session = nextSession++;
   });

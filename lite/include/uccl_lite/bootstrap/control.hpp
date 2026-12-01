@@ -29,6 +29,8 @@ inline uint16_t hostControlInitialPort(void const* session, size_t bytes) {
 class HostControl {
  public:
   static constexpr int maxRanks = 32;
+  int rank() const { return rank_; }
+  int ranks() const { return ranks_; }
 
  private:
   using Clock = std::chrono::steady_clock;

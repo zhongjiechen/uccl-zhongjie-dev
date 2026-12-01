@@ -271,3 +271,24 @@ $(BUILD)/uccl_lite_direct_calibration_check: tests/collectives/direct_calibratio
 .PHONY: direct-cache-check
 
 .PHONY: direct-calibration-check
+.PHONY: prepared-legacy-client-check
+prepared-legacy-client-check: $(BUILD)/uccl_lite_legacy_prepared_client
+$(BUILD)/legacy-prepared/include/uccl_lite/runtime/prepared_local.hpp:
+	mkdir -p $(@D)
+	git show 430dcfe8188c50f19415eb8199df2ab21893a2ee:lite/include/uccl_lite/runtime/prepared_local.hpp > $@
+$(BUILD)/uccl_lite_legacy_prepared_client: tests/collectives/legacy_prepared_client.cu $(BUILD)/legacy-prepared/include/uccl_lite/runtime/prepared_local.hpp $(BUILD)/runtime/libuccl_lite_prepared.so
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -I$(BUILD)/legacy-prepared/include -Iinclude -I$(NCCL_HOME)/include $(MPI_INC) $< -L$(BUILD)/runtime -luccl_lite_prepared -Xlinker=-rpath=$(abspath $(BUILD)/runtime) $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib -Xcompiler=-pthread -o $@
+.PHONY: prepared-fabric-check
+prepared-fabric-check: $(BUILD)/uccl_lite_prepared_fabric_check
+$(BUILD)/uccl_lite_prepared_fabric_check: tests/collectives/prepared_fabric_check.cu tests/collectives/scalar_oracle.cuh $(BUILD)/runtime/libuccl_lite_prepared.a $(BUILD)/integration/native_fallback.o
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude -Iintegration/nccl_lite/prepared -I$(NCCL_HOME)/include $(MPI_INC) $< $(BUILD)/runtime/libuccl_lite_prepared.a $(BUILD)/integration/native_fallback.o $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib $(IB_LIB) -lcuda -Xcompiler=-pthread -ldl -o $@
+
+.PHONY: shard-wait-check
+shard-wait-check: $(BUILD)/uccl_lite_shard_wait_check
+$(BUILD)/uccl_lite_shard_wait_check: tests/collectives/shard_wait_check.cu include/uccl_lite/collectives/shard_device.cuh
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude $< -Xcompiler=-pthread -o $@
+.PHONY: nccl-tests-mpi
+NCCL_TESTS_HOME ?= $(HOME)/third_party/nccl-tests
+NCCL_TESTS_MPI_HOME ?= /usr/mpi/gcc/openmpi-4.1.7rc1
+nccl-tests-mpi:
+	$(MAKE) -C $(NCCL_TESTS_HOME) MPI=1 MPI_HOME=$(NCCL_TESTS_MPI_HOME) CUDA_HOME=$(CUDA_HOME) NCCL_HOME=$(NCCL_HOME) BUILDDIR=$(abspath $(BUILD)/nccl-tests-mpi) -j2

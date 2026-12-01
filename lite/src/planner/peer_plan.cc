@@ -111,6 +111,23 @@ class Model {
 };
 }  // namespace
 
+std::vector<ResourceDemand> peerTransferDemands(Topology const& topology,
+                                                int source, int destination,
+                                                size_t bytes, PathKind kind) {
+  Model model{topology};
+  model.memory(source, bytes);
+  model.memory(destination, bytes);
+  model.wire(source, destination, bytes, kind);
+  return std::move(model.stage.demands);
+}
+std::vector<ResourceDemand> peerWireDemands(Topology const& topology,
+                                            int source, int destination,
+                                            size_t bytes, PathKind kind) {
+  Model model{topology};
+  model.wire(source, destination, bytes, kind);
+  return std::move(model.stage.demands);
+}
+
 std::vector<int> peerTreeParents(Topology const& t, size_t basisBytes) {
   size_t n = t.devices.size();
   if (n < 2 || n > 32 || !basisBytes || t.peerAccess.size() != n * n) return {};

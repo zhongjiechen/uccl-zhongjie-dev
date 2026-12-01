@@ -1,6 +1,7 @@
 #pragma once
 #include "uccl_lite/local_plan.hpp"
 #include "uccl_lite/runtime/collective_backend.hpp"
+#include "uccl_lite/runtime/shard_selection.hpp"
 #include <array>
 
 namespace uccl_lite::runtime {
@@ -60,6 +61,8 @@ class PreparedLocalRuntime {
  public:
   PreparedLocalRuntime(BackendContext context,
                        LocalPreparationOptions options = {});
+  PreparedLocalRuntime(BackendContext, LocalPreparationOptions,
+                       ShardPreparationOptions);
   ~PreparedLocalRuntime();
   PreparedLocalRuntime(PreparedLocalRuntime const&) = delete;
   PreparedLocalRuntime& operator=(PreparedLocalRuntime const&) = delete;
@@ -80,6 +83,9 @@ class PreparedLocalRuntime {
   bool peerInitialized() const;
   bool peerPacketInitialized() const;
   bool peerTreeInitialized() const;
+  bool plannedPeerInitialized() const;
+  LocalShardSelection const& shardSelection(size_t plan) const;
+  LocalShardSelection const& graphShardSelection(size_t graph) const;
   bool idle() const;
 
  private:

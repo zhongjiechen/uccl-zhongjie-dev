@@ -50,48 +50,74 @@ RuntimeBackend backend(LocalBackend kind) {
       return RuntimeBackend::Caller;
   }
 }
-PreparedSelection report(LocalSelection const& s) {
+PreparedSelection report(LocalSelection const& s,
+                         LocalShardSelection const& shards) {
   PreparedSelection result;
   result.request = s.request;
-  result.backend = backend(s.backend);
+  result.backend =
+      shards.selected ? RuntimeBackend::PlannedPeer : backend(s.backend);
   result.graph = s.graph;
   result.topologyIdentity = s.topologyIdentity;
   result.executorIdentity = s.executorIdentity;
   result.baselineIdentity = s.fallbackIdentity;
   result.reason = s.reason;
+  auto const& legacy = shards.legacy ? *shards.legacy : s;
   for (size_t i = 0; i < kLocalAlternatives.size(); ++i) {
     CandidateEvidence c;
     c.backend = backend(kLocalAlternatives[i]);
-    c.eligible = i == 0   ? s.peerEligible
-                 : i == 1 ? s.hostEligible
-                 : i == 2 ? s.peerPacketEligible
-                          : s.peerTreeEligible;
-    c.correct = s.candidateCorrect[i];
-    c.samples = s.samples[size_t(kLocalAlternatives[i])];
-    c.baselineSamples = s.fallbackSamples[i];
-    if (i == 0) c.resourceEstimateUs = s.peerResourceEstimateUs;
-    if (i == 2) c.executionRankOrder = s.peerPacketRankOrder;
+    c.eligible = i == 0   ? legacy.peerEligible
+                 : i == 1 ? legacy.hostEligible
+                 : i == 2 ? legacy.peerPacketEligible
+                          : legacy.peerTreeEligible;
+    c.correct = legacy.candidateCorrect[i];
+    c.samples = legacy.samples[size_t(kLocalAlternatives[i])];
+    c.baselineSamples = legacy.fallbackSamples[i];
+    if (i == 0) c.resourceEstimateUs = legacy.peerResourceEstimateUs;
+    if (i == 2) c.executionRankOrder = legacy.peerPacketRankOrder;
     if (i == 3) {
-      c.peerTreeParents = s.peerTreeParents;
-      c.resourceEstimateUs = s.peerTreeResourceEstimateUs;
-      c.resourceSerialUs = s.peerTreeSerialUs;
-      c.resourceDependencyUs = s.peerTreeDependencyUs;
-      c.resourceLoadUs = s.peerTreeResourceLoadUs;
+      c.peerTreeParents = legacy.peerTreeParents;
+      c.resourceEstimateUs = legacy.peerTreeResourceEstimateUs;
+      c.resourceSerialUs = legacy.peerTreeSerialUs;
+      c.resourceDependencyUs = legacy.peerTreeDependencyUs;
+      c.resourceLoadUs = legacy.peerTreeResourceLoadUs;
+    }
+    result.candidates.push_back(std::move(c));
+  }
+  for (auto const& trial : shards.trials) {
+    CandidateEvidence c;
+    c.backend = RuntimeBackend::PlannedPeer;
+    c.eligible = trial.model.eligible;
+    c.correct = trial.correct;
+    c.samples = trial.samples;
+    c.baselineSamples = trial.baselineSamples;
+    c.configurationIdentities = {trial.identity};
+    c.resourceModelIdentity = trial.identity;
+    c.resourceModelReason = trial.model.reason;
+    if (trial.model.estimated) {
+      c.resourceEstimateUs = trial.model.microseconds;
+      c.resourceSerialUs = trial.model.serialUs;
+      c.resourceDependencyUs = trial.model.dependencyOnlyUs;
+      c.resourceLoadUs = trial.model.resourceLoadUs;
     }
     result.candidates.push_back(std::move(c));
   }
   return result;
 }
-PreparedSelection report(NetworkSelection const& s) {
+PreparedSelection report(NetworkSelection const& s,
+                         DistributedShardSelection const& shards,
+                         bool graph = false) {
   PreparedSelection result;
   result.request = s.request;
+  result.graph = graph;
   result.fromCache = (s.fromCache || s.direct.fromCache) &&
                      (!s.candidateEligible || s.fromCache) &&
                      (!s.direct.eligible || s.direct.fromCache) &&
                      s.poolCandidateSamples.empty();
   result.cacheStatus =
       "hierarchy: " + s.cacheStatus + "; direct: " + s.direct.cacheStatus;
-  result.backend = s.backend == NetworkBackend::Hierarchy
+  result.backend = s.backend == NetworkBackend::Shards
+                       ? RuntimeBackend::PlannedDistributed
+                   : s.backend == NetworkBackend::Hierarchy
                        ? RuntimeBackend::NetworkHierarchy
                    : s.backend == NetworkBackend::DirectExchange
                        ? RuntimeBackend::DirectExchange
@@ -139,6 +165,26 @@ PreparedSelection report(NetworkSelection const& s) {
   d.validationSamples = s.direct.validationSamples;
   d.validationBaselineSamples = s.direct.validationBaselineSamples;
   result.candidates.push_back(std::move(d));
+  for (auto const& trial : shards.trials) {
+    CandidateEvidence c;
+    c.backend = RuntimeBackend::PlannedDistributed;
+    c.eligible = trial.model.eligible;
+    c.correct = trial.correct;
+    c.samples = trial.samples;
+    c.baselineSamples = trial.baselineSamples;
+    c.resourceModelIdentity = trial.identity;
+    c.resourceModelReason = trial.model.reason;
+    c.configurationIdentities = {trial.identity};
+    if (trial.model.estimated) {
+      c.resourceEstimateUs = trial.model.microseconds;
+      c.resourceSerialUs = trial.model.serialUs;
+      c.resourceDependencyUs = trial.model.dependencyOnlyUs;
+      c.resourceLoadUs = trial.model.resourceLoadUs;
+    }
+    result.candidates.push_back(std::move(c));
+  }
+  if (s.backend == NetworkBackend::Shards && shards.selected)
+    result.executorIdentity += ";" + shards.selected->plan.id;
   return result;
 }
 }  // namespace
@@ -146,6 +192,7 @@ class PreparedRuntime::Impl {
  public:
   RuntimeContext context;
   PreparationOptions options;
+  ShardPreparationOptions shardOptions;
   std::shared_ptr<mscclpp::TcpBootstrap> control;
   std::unique_ptr<PreparedLocalRuntime> local;
   std::unique_ptr<PreparedNetworkRuntime> distributed;
@@ -166,8 +213,8 @@ class PreparedRuntime::Impl {
   };
   std::vector<Plan> plans;
   std::vector<Graph> graphs;
-  Impl(RuntimeContext c, PreparationOptions o)
-      : context(c), options(std::move(o)) {
+  Impl(RuntimeContext c, PreparationOptions o, ShardPreparationOptions shards)
+      : context(c), options(std::move(o)), shardOptions(shards) {
     if (c.ranks < 1 || c.ranks > 32 || c.rank < 0 || c.rank >= c.ranks ||
         c.device < 0 || !c.capacity || c.capacity > (1UL << 30))
       throw std::invalid_argument("invalid runtime participant context");
@@ -181,13 +228,6 @@ class PreparedRuntime::Impl {
       synchronize();
     } catch (...) {
     }
-    for (auto const& g : graphs)
-      if (g.active && !g.local) {
-        try {
-          options.fallback.backend->releaseGraph(g.child);
-        } catch (...) {
-        }
-      }
     local.reset();
     distributed.reset();
     if (done) cudaEventDestroy(done);
@@ -256,12 +296,19 @@ class PreparedRuntime::Impl {
       control->initialize(context.id, 120);
     }
     std::ostringstream policy, state;
-    policy << int(options.dtype) << ':' << options.fallbackOnly << ':'
-           << options.allowPeer << ':' << options.allowHost << ':'
-           << options.allowPeerPacket << ':' << options.allowNetwork << ':'
-           << options.allowPeerDirect << ':' << options.allowPeerTree << ':'
-           << options.probeResources << ':' << options.hardwareProfile << ':'
-           << options.networkPlanCache << ':' << options.fallback.identity;
+    policy << shardOptions.enabled << ":" << int(shardOptions.reductionOrder)
+           << ":" << shardOptions.maxChannels << ":"
+           << shardOptions.maxCandidates << ":" << int(options.dtype) << ':'
+           << options.fallbackOnly << ':' << options.allowPeer << ':'
+           << options.allowHost << ':' << options.allowPeerPacket << ':'
+           << options.allowNetwork << ':' << options.allowPeerDirect << ':'
+           << options.allowPeerTree << ':' << options.probeResources << ':'
+           << options.hardwareProfile << ':' << options.networkPlanCache << ':'
+           << options.fallback.identity;
+    for (auto p : shardOptions.localProtocols) policy << ":protocol=" << int(p);
+    for (auto p : shardOptions.localStoragePolicies)
+      policy << ":storage=" << int(p);
+    for (bool p : shardOptions.peerMask) policy << (p ? '1' : '0');
     state << plans.size() << ':' << graphs.size() << ':' << bool(local) << ':'
           << bool(distributed);
     for (auto const& g : graphs) state << ':' << g.active;
@@ -408,7 +455,8 @@ class PreparedRuntime::Impl {
         o.allowPeerTree = options.allowPeerTree;
         o.probeResources = options.probeResources;
         o.hardwareProfile = options.hardwareProfile;
-        localCandidate = std::make_unique<PreparedLocalRuntime>(c, o);
+        localCandidate =
+            std::make_unique<PreparedLocalRuntime>(c, o, shardOptions);
       } else {
         NetworkPreparationOptions o;
         o.dtype = options.dtype;
@@ -418,7 +466,8 @@ class PreparedRuntime::Impl {
             options.allowNetwork && found.domain == RuntimeDomain::Distributed;
         o.probeResources = options.probeResources;
         o.planCache = options.networkPlanCache;
-        distributedCandidate = std::make_unique<PreparedNetworkRuntime>(c, o);
+        distributedCandidate =
+            std::make_unique<PreparedNetworkRuntime>(c, o, shardOptions);
       }
       check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
     } catch (...) {
@@ -455,12 +504,31 @@ class PreparedRuntime::Impl {
     recorded = true;
     last = stream;
   }
+  void refreshDistributed() {
+    if (!distributed) return;
+    int ready = 1;
+    try {
+      for (auto& p : plans)
+        p.selection = report(distributed->selection(p.child),
+                             distributed->shardSelection(p.child));
+      for (auto& g : graphs)
+        if (g.active && !g.local)
+          g.selection = report(distributed->graphSelection(g.child),
+                               distributed->graphShardSelection(g.child), true);
+    } catch (...) {
+      ready = 0;
+    }
+    agreed(ready, "distributed pool report refresh failed collectively");
+  }
 };
 NetworkId PreparedRuntime::createUniqueId() {
   return PreparedNetworkRuntime::createUniqueId();
 }
 PreparedRuntime::PreparedRuntime(RuntimeContext c, PreparationOptions o)
-    : impl_(std::make_unique<Impl>(c, std::move(o))) {}
+    : PreparedRuntime(c, std::move(o), {}) {}
+PreparedRuntime::PreparedRuntime(RuntimeContext c, PreparationOptions o,
+                                 ShardPreparationOptions shards)
+    : impl_(std::make_unique<Impl>(c, std::move(o), shards)) {}
 PreparedRuntime::~PreparedRuntime() = default;
 size_t PreparedRuntime::prepare(CollectiveRequest const& request) {
   auto& s = *impl_;
@@ -469,16 +537,7 @@ size_t PreparedRuntime::prepare(CollectiveRequest const& request) {
   s.discover();
   auto child =
       s.local ? s.local->prepare(request) : s.distributed->prepare(request);
-  if (s.distributed) {
-    int ready = 1;
-    try {
-      for (auto& p : s.plans)
-        p.selection = report(s.distributed->selection(p.child));
-    } catch (...) {
-      ready = 0;
-    }
-    s.agreed(ready, "distributed pool report refresh failed collectively");
-  }
+  s.refreshDistributed();
   for (size_t i = 0; i < s.plans.size(); ++i)
     if (s.plans[i].child == child) {
       s.valid = true;
@@ -488,8 +547,10 @@ size_t PreparedRuntime::prepare(CollectiveRequest const& request) {
   int ready = 1;
   try {
     s.plans.reserve(s.plans.size() + 1);
-    selection = s.local ? report(s.local->selection(child))
-                        : report(s.distributed->selection(child));
+    selection = s.local ? report(s.local->selection(child),
+                                 s.local->shardSelection(child))
+                        : report(s.distributed->selection(child),
+                                 s.distributed->shardSelection(child));
   } catch (...) {
     ready = 0;
   }
@@ -517,44 +578,19 @@ size_t PreparedRuntime::prepareGraph(CollectiveRequest const& request,
   s.valid = false;
   s.begin(1, key(request), s.bindings(request, input, output));
   s.discover();
-  size_t child = 0, plan = 0;
-  if (s.local)
-    child = s.local->prepareGraph(request, input, output);
-  else {
-    s.agreed(s.options.fallback.backend->supportsGraphs(),
-             "caller has no distributed graph implementation");
-    auto fallback = request;
-    fallback.fallbackOnly = true;
-    plan = s.distributed->prepare(fallback);
-    int ready = 1;
-    bool made = false;
-    try {
-      child = s.options.fallback.backend->prepareGraph(request.operation, input,
-                                                       output, request.count);
-      made = true;
-    } catch (...) {
-      ready = 0;
-    }
-    try {
-      s.agreed(ready, "caller graph construction failed collectively");
-    } catch (...) {
-      if (made) s.options.fallback.backend->releaseGraph(child);
-      throw;
-    }
-  }
+  size_t child = s.local ? s.local->prepareGraph(request, input, output)
+                         : s.distributed->prepareGraph(request, input, output);
+  s.refreshDistributed();
   PreparedSelection selection;
   int ready = 1;
   try {
     s.graphs.reserve(s.graphs.size() + 1);
     if (s.local)
-      selection = report(s.local->graphSelection(child));
-    else {
-      selection = report(s.distributed->selection(plan));
-      selection.request = request;
-      selection.graph = true;
-      selection.reason =
-          "caller graph: no accelerated distributed graph candidate";
-    }
+      selection = report(s.local->graphSelection(child),
+                         s.local->graphShardSelection(child));
+    else
+      selection = report(s.distributed->graphSelection(child),
+                         s.distributed->graphShardSelection(child), true);
   } catch (...) {
     ready = 0;
   }
@@ -564,7 +600,7 @@ size_t PreparedRuntime::prepareGraph(CollectiveRequest const& request,
     if (s.local)
       s.local->releaseGraph(child);
     else
-      s.options.fallback.backend->releaseGraph(child);
+      s.distributed->releaseGraph(child);
     throw;
   }
   s.graphs.push_back({child, bool(s.local), true, std::move(selection)});
@@ -579,7 +615,7 @@ void PreparedRuntime::launchGraph(size_t graph, cudaStream_t stream) {
   if (g.local)
     s.local->launchGraph(g.child, stream);
   else
-    s.options.fallback.backend->launchGraph(g.child, stream);
+    s.distributed->launchGraph(g.child, stream);
   s.record(stream);
 }
 void PreparedRuntime::releaseGraph(size_t graph) {
@@ -590,7 +626,7 @@ void PreparedRuntime::releaseGraph(size_t graph) {
   if (g.local)
     s.local->releaseGraph(g.child);
   else
-    s.options.fallback.backend->releaseGraph(g.child);
+    s.distributed->releaseGraph(g.child);
   g.active = false;
 }
 void PreparedRuntime::synchronize() { impl_->synchronize(); }
@@ -599,11 +635,28 @@ bool PreparedRuntime::acceleratedResourcesInitialized() const {
   auto& s = *impl_;
   return s.local ? (s.local->peerInitialized() || s.local->hostInitialized() ||
                     s.local->peerPacketInitialized() ||
-                    s.local->peerTreeInitialized())
+                    s.local->peerTreeInitialized() ||
+                    s.local->plannedPeerInitialized())
                  : s.distributed && s.distributed->networkInitialized();
 }
 RuntimePlacement const& PreparedRuntime::placement() const {
   return impl_->placement;
+}
+std::shared_ptr<ShardPlanCandidate const> PreparedRuntime::shardPlan(
+    size_t plan) const {
+  auto const& s = *impl_;
+  if (s.local) return s.local->shardSelection(s.plans.at(plan).child).selected;
+  if (s.distributed &&
+      s.plans.at(plan).selection.backend == RuntimeBackend::PlannedDistributed)
+    return s.distributed->shardSelection(s.plans.at(plan).child).selected;
+  return nullptr;
+}
+DistributedShardSelection const& PreparedRuntime::networkShardSelection(
+    size_t plan) const {
+  static DistributedShardSelection const empty;
+  auto const& s = *impl_;
+  return s.distributed ? s.distributed->shardSelection(s.plans.at(plan).child)
+                       : empty;
 }
 PreparedSelection const& PreparedRuntime::selection(size_t plan) const {
   return impl_->plans.at(plan).selection;

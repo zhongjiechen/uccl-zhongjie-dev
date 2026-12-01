@@ -47,6 +47,9 @@ class PreparedLocalRuntime::Impl {
  public:
   BackendContext context;
   LocalPreparationOptions options;
+  ShardPreparationOptions shardOptions;
+  std::map<size_t, LocalShardSelection> shardResults;
+  std::map<size_t, std::unique_ptr<CollectiveBackend>> shardExecutors;
   std::unique_ptr<bootstrap::HostControl> control;
   Topology topology;
   std::string topologyIdentity, executorIdentity, fallbackIdentity;
@@ -66,8 +69,28 @@ class PreparedLocalRuntime::Impl {
   };
   std::vector<GraphBinding> graphs;
 
-  Impl(BackendContext c, LocalPreparationOptions o)
-      : context(std::move(c)), options(std::move(o)) {
+  Impl(BackendContext c, LocalPreparationOptions o,
+       ShardPreparationOptions shards)
+      : context(std::move(c)), options(std::move(o)), shardOptions(shards) {
+    auto& protocols = shardOptions.localProtocols;
+    for (auto protocol : protocols)
+      if (protocol != Protocol::LoadStore && protocol != Protocol::Packet &&
+          protocol != Protocol::BulkCopy)
+        throw std::invalid_argument("invalid local shard protocol policy");
+    std::sort(protocols.begin(), protocols.end());
+    protocols.erase(std::unique(protocols.begin(), protocols.end()),
+                    protocols.end());
+    auto& storage = shardOptions.localStoragePolicies;
+    for (auto value : storage)
+      if (value != ShardLocalStorage::Device &&
+          value != ShardLocalStorage::MappedHost &&
+          value != ShardLocalStorage::Hybrid)
+        throw std::invalid_argument("invalid local storage policy");
+    std::sort(storage.begin(), storage.end());
+    storage.erase(std::unique(storage.begin(), storage.end()), storage.end());
+    if (!shardOptions.peerMask.empty() &&
+        shardOptions.peerMask.size() != size_t(context.ranks * context.ranks))
+      throw std::invalid_argument("invalid local peer constraint");
     if (context.ranks < (options.fallback.backend ? 1 : 2) ||
         context.ranks > 32 || context.rank < 0 ||
         context.rank >= context.ranks || !context.capacity ||
@@ -86,7 +109,7 @@ class PreparedLocalRuntime::Impl {
     for (auto const& graph : graphs)
       if (graph.executable != absent) {
         try {
-          backend(plans[graph.plan].backend)->releaseGraph(graph.executable);
+          forPlan(graph.plan)->releaseGraph(graph.executable);
         } catch (...) {
         }
       }
@@ -94,6 +117,7 @@ class PreparedLocalRuntime::Impl {
     packet.reset();
     peer.reset();
     tree.reset();
+    shardExecutors.clear();
     if (done) cudaEventDestroy(done);
     if (previous >= 0 && previous != context.device) cudaSetDevice(previous);
   }
@@ -110,6 +134,14 @@ class PreparedLocalRuntime::Impl {
            : kind == LocalBackend::PeerPacket ? packet.get()
            : kind == LocalBackend::Host       ? host.get()
                                               : peer.get();
+  }
+  bool hasShard(size_t plan) const {
+    auto it = shardResults.find(plan);
+    return it != shardResults.end() && bool(it->second.selected);
+  }
+  CollectiveBackend* forPlan(size_t plan) {
+    if (hasShard(plan)) return shardExecutors.at(plan).get();
+    return backend(plans.at(plan).backend);
   }
   bool bindingsMatch(LocalRequest const& request, void const* input,
                      void* output) const {
@@ -156,7 +188,7 @@ class PreparedLocalRuntime::Impl {
       int released = 1;
       try {
         if (graph.executable != absent) {
-          backend(plans[graph.plan].backend)->releaseGraph(graph.executable);
+          forPlan(graph.plan)->releaseGraph(graph.executable);
           graph.executable = absent;
         }
       } catch (...) {
@@ -171,7 +203,9 @@ class PreparedLocalRuntime::Impl {
   size_t finish(size_t plan) {
     // Recreate every retained executor after isolated qualification, including
     // recovery through a cache hit following a failed preparation.
-    for (auto const& p : plans) {
+    for (size_t i = 0; i < plans.size(); ++i) {
+      if (hasShard(i)) continue;
+      auto const& p = plans[i];
       if (p.backend == LocalBackend::Peer && !peer)
         peer = create(peerStagedBackend(options.dtype));
       if (p.backend == LocalBackend::Host && !host)
@@ -181,12 +215,16 @@ class PreparedLocalRuntime::Impl {
       if (p.backend == LocalBackend::PeerTree && !tree)
         tree = create(peerTreeBackend(options.dtype, treeParents));
     }
+    for (size_t i = 0; i < plans.size(); ++i)
+      if (hasShard(i) && !shardExecutors.count(i))
+        shardExecutors[i] = create(
+            plannedPeerBackend(*shardResults.at(i).selected, control.get()));
     if (!done) check(cudaEventCreateWithFlags(&done, cudaEventDisableTiming));
     for (auto& graph : graphs)
       if (graph.active && graph.executable == absent)
         graph.executable =
-            makeGraph(*backend(plans[graph.plan].backend),
-                      plans[graph.plan].request, graph.input, graph.output);
+            makeGraph(*forPlan(graph.plan), plans[graph.plan].request,
+                      graph.input, graph.output);
     preparationValid = true;
     return plan;
   }
@@ -208,8 +246,18 @@ class PreparedLocalRuntime::Impl {
     wire.device = context.device;
     wire.pid = getpid();
     wire.fallbackLocal = hash(options.fallback.localIdentity);
+    std::string protocolPolicy;
+    for (auto protocol : shardOptions.localProtocols)
+      protocolPolicy += ":" + std::to_string(int(protocol));
+    for (auto storage : shardOptions.localStoragePolicies)
+      protocolPolicy += ":s" + std::to_string(int(storage));
+    for (bool peer : shardOptions.peerMask) protocolPolicy += peer ? "1" : "0";
     wire.options = hash(
-        options.hardwareProfile +
+        std::to_string(shardOptions.enabled) +
+        ";shards=" + std::to_string(int(shardOptions.reductionOrder)) + ":" +
+        std::to_string(shardOptions.maxChannels) + ":" +
+        std::to_string(shardOptions.maxCandidates) +
+        ";protocols=" + protocolPolicy + ";" + options.hardwareProfile +
         (options.probeResources ? ";probe" : ";no-probe") +
         (options.fallbackOnly ? ";global-fallback-only" : ";global-auto") +
         (request.fallbackOnly ? ";request-fallback" : ";request-auto") +
@@ -462,8 +510,296 @@ class PreparedLocalRuntime::Impl {
     if (index == 3) return peerTreeBackend(options.dtype, treeParents);
     throw std::invalid_argument("invalid local alternative");
   }
+  void qualifyShards(LocalSelection& result, LocalRequest const& request,
+                     Probe& probe, bool graph) {
+    cudaDeviceProp property{};
+    check(cudaGetDeviceProperties(&property, context.device));
+    auto capacities = gather(unsigned(property.multiProcessorCount));
+    unsigned capacity = *std::min_element(capacities.begin(), capacities.end());
+    struct Config {
+      int algorithm, estimated, transfer, protocol, storage, preferHost;
+      unsigned channels, threads;
+      size_t chunk;
+      double us, serial, dependency, load;
+    };
+    std::vector<Config> configurations;
+    int valid = 1;
+    if (!context.rank) {
+      try {
+        auto catalogue =
+            peerShardCatalogue(topology, workload(request), shardOptions,
+                               capacity, options.allowPeer, options.allowHost);
+        std::vector<std::pair<ShardPlanOptions, PlanEstimate>> ranked;
+        std::set<std::string> compiled;
+        for (auto const& option : catalogue) {
+          try {
+            auto plan =
+                compilePeerShardPlan(topology, workload(request), option);
+            if (!compiled.insert(plan.plan.id).second) continue;
+            auto estimate =
+                chooseShardPlan(topology, workload(request), graph, {plan})
+                    .candidates[0];
+            if (estimate.eligible) ranked.emplace_back(option, estimate);
+          } catch (std::invalid_argument const&) {
+            // Disconnected peer graphs do not disqualify mapped-host graphs.
+          }
+        }
+        std::stable_sort(ranked.begin(), ranked.end(),
+                         [](auto const& a, auto const& b) {
+                           return a.second.microseconds < b.second.microseconds;
+                         });
+        // Reserve a measured-prior representative for each algorithm before
+        // spending remaining slots on alternative launch/chunk configurations.
+        using Family = std::tuple<Algorithm, Protocol, ShardLocalStorage>;
+        auto family = [](ShardPlanOptions const& o) {
+          return Family{o.algorithm, o.protocol, o.localStorage};
+        };
+        std::set<Family> covered;
+        std::map<Family, PeerTransfer> firstTransfer;
+        std::vector<size_t> selected;
+        auto packetQuota = [&](ShardPlanOptions const& o) {
+          auto w = workload(request);
+          size_t elements = w.bytes / scalarBytes(w.dtype);
+          size_t extent = (elements + context.ranks - 1) / context.ranks;
+          size_t width = o.chunkBytes / sizeof(float);
+          size_t chunks = shardChunkCount(w, context.ranks, o.chunkBytes);
+          unsigned limit = std::min(shardOptions.maxChannels, capacity),
+                   lanes = unsigned(std::min<size_t>(limit, chunks));
+          unsigned threads =
+              (std::min(extent, width) + 1) / 2 > 128 ? 512 : 128;
+          return std::make_pair(lanes, threads);
+        };
+        auto copyQuota = [&](ShardPlanOptions const& o) {
+          auto w = workload(request);
+          unsigned lanes = unsigned(std::min<size_t>(
+              std::min(shardOptions.maxChannels, capacity),
+              shardChunkCount(w, context.ranks, o.chunkBytes)));
+          size_t elements = w.bytes / scalarBytes(w.dtype);
+          size_t extent = (elements + context.ranks - 1) / context.ranks;
+          return std::make_pair(
+              lanes, std::min(extent, o.chunkBytes / 4) <= 128 ? 128u : 512u);
+        };
+        // Keep the established bulk throughput configurations in the measured
+        // portfolio as new protocols are added. Bandwidth bounds can rank a
+        // small CTA first but do not establish its issue throughput. Reserve
+        // both directions before experimental protocol alternatives consume
+        // the budget.
+        std::set<std::pair<Algorithm, PeerTransfer>> bulkWide;
+        for (size_t i = 0;
+             i < ranked.size() && selected.size() < shardOptions.maxCandidates;
+             ++i) {
+          auto const& o = ranked[i].first;
+          if (o.protocol != Protocol::LoadStore ||
+              o.localStorage != ShardLocalStorage::Device ||
+              o.channels != std::min(shardOptions.maxChannels, capacity) ||
+              o.threads != 512)
+            continue;
+          if (bulkWide.emplace(o.algorithm, o.transfer).second &&
+              std::find(selected.begin(), selected.end(), i) ==
+                  selected.end()) {
+            selected.push_back(i);
+            covered.insert(family(o));
+            firstTransfer.emplace(family(o), o.transfer);
+          }
+        }
+        for (size_t i = 0;
+             i < ranked.size() && selected.size() < shardOptions.maxCandidates;
+             ++i) {
+          auto const& o = ranked[i].first;
+          // A packet service bound has no concurrency model. Start both
+          // transfer directions at the same work-sized quota, rather than
+          // letting a tiny bound change swap push/pull between one and many
+          // CTAs. Actual qualification, not the bound, admits either one.
+          if (o.protocol == Protocol::Packet &&
+              std::make_pair(o.channels, o.threads) != packetQuota(o))
+            continue;
+          if (o.protocol == Protocol::BulkCopy &&
+              (o.chunkBytes !=
+                   copyShardChunkLimit(workload(request), context.ranks) ||
+               std::make_pair(o.channels, o.threads) != copyQuota(o)))
+            continue;
+          if (covered.insert(family(o)).second) {
+            selected.push_back(i);
+            firstTransfer[family(o)] = o.transfer;
+          }
+        }
+        // Aggregate link measurements do not express the number of
+        // outstanding loads a small CTA can sustain. Retain a throughput
+        // configuration for each algorithm/protocol before spending the
+        // budget on nearby geometries. Use the other transfer direction, so
+        // both read and write protocols receive a real trial. In particular,
+        // the packet service bound models neither remote polling nor issue.
+        std::set<Family> wide;
+        for (auto protocol :
+             {Protocol::BulkCopy, Protocol::Packet, Protocol::LoadStore})
+          for (size_t i = 0; i < ranked.size() &&
+                             selected.size() < shardOptions.maxCandidates;
+               ++i) {
+            auto const& o = ranked[i].first;
+            if (o.protocol != protocol) continue;
+            if (o.protocol == Protocol::BulkCopy &&
+                o.chunkBytes !=
+                    copyShardChunkLimit(workload(request), context.ranks))
+              continue;
+            auto quota =
+                o.protocol == Protocol::BulkCopy ? copyQuota(o)
+                : o.protocol == Protocol::Packet
+                    ? packetQuota(o)
+                    : std::make_pair(
+                          std::min(shardOptions.maxChannels, capacity), 512u);
+            if (std::make_pair(o.channels, o.threads) != quota ||
+                o.transfer == firstTransfer.at(family(o)))
+              continue;
+            if (wide.insert(family(o)).second &&
+                std::find(selected.begin(), selected.end(), i) ==
+                    selected.end())
+              selected.push_back(i);
+          }
+        std::set<std::tuple<Family, PeerTransfer>> protocols;
+        for (size_t i : selected)
+          protocols.emplace(family(ranked[i].first), ranked[i].first.transfer);
+        for (size_t i = 0;
+             i < ranked.size() && selected.size() < shardOptions.maxCandidates;
+             ++i)
+          if (protocols
+                  .emplace(family(ranked[i].first), ranked[i].first.transfer)
+                  .second)
+            selected.push_back(i);
+        for (size_t i = 0;
+             i < ranked.size() && selected.size() < shardOptions.maxCandidates;
+             ++i)
+          if (std::find(selected.begin(), selected.end(), i) == selected.end())
+            selected.push_back(i);
+        for (size_t i : selected) {
+          auto const& o = ranked[i].first;
+          auto const& e = ranked[i].second;
+          configurations.push_back(
+              {int(o.algorithm), int(e.estimated), int(o.transfer),
+               int(o.protocol), int(o.localStorage),
+               int(o.preferHostAcrossNuma), o.channels, o.threads, o.chunkBytes,
+               e.microseconds, e.serialUs, e.dependencyOnlyUs,
+               e.resourceLoadUs});
+        }
+      } catch (std::exception const& e) {
+        std::fprintf(stderr, "shard catalogue: %s\n", e.what());
+        valid = 0;
+      }
+    }
+    control->broadcast(&valid, sizeof(valid));
+    if (!valid) throw std::runtime_error("shard catalogue preparation failed");
+    size_t count = configurations.size();
+    control->broadcast(&count, sizeof(count));
+    configurations.resize(count);
+    if (count)
+      control->broadcast(configurations.data(), count * sizeof(Config));
+    auto median = [](std::vector<double> values) {
+      if (values.empty()) return std::numeric_limits<double>::infinity();
+      std::sort(values.begin(), values.end());
+      size_t n = values.size();
+      return n % 2 ? values[n / 2] : (values[n / 2 - 1] + values[n / 2]) / 2;
+    };
+    double best = result.backend == LocalBackend::Fallback
+                      ? std::numeric_limits<double>::infinity()
+                      : median(result.samples[size_t(result.backend)]);
+    LocalShardSelection selection;
+    size_t winningTrial = absent;
+    for (auto const& config : configurations) {
+      ShardTrialEvidence evidence;
+      evidence.options.algorithm = Algorithm(config.algorithm);
+      evidence.options.transfer = PeerTransfer(config.transfer);
+      evidence.options.protocol = Protocol(config.protocol);
+      evidence.options.localStorage = ShardLocalStorage(config.storage);
+      evidence.options.preferHostAcrossNuma = config.preferHost;
+      evidence.options.peerMask = shardOptions.peerMask;
+      evidence.options.chunkBytes = config.chunk;
+      evidence.options.channels = config.channels;
+      evidence.options.threads = config.threads;
+      evidence.options.reductionOrder = shardOptions.reductionOrder;
+      auto plan = std::make_shared<ShardPlanCandidate>(
+          compilePeerShardPlan(topology, workload(request), evidence.options));
+      evidence.identity = plan->plan.id;
+      evidence.model.eligible = true;
+      evidence.model.estimated = config.estimated;
+      evidence.model.microseconds = config.us;
+      evidence.model.serialUs = config.serial;
+      evidence.model.dependencyOnlyUs = config.dependency;
+      evidence.model.resourceLoadUs = config.load;
+      evidence.model.reason =
+          !config.estimated ? "unmeasured capability prior"
+          : evidence.options.protocol == Protocol::Packet
+              ? "packet payload-service bound; dependencies, issue and polling "
+                "require measurement"
+              : "executable task resource estimate";
+      evidence.correct = true;
+      int seed = 0;
+      for (int round = 0; round < 3; ++round) {
+        if (!block(*options.fallback.backend, probe, request, seed,
+                   evidence.baselineSamples, graph))
+          throw std::runtime_error("caller fallback failed before shard trial");
+        std::unique_ptr<CollectiveBackend> executor;
+        try {
+          executor = create(plannedPeerBackend(*plan, control.get()));
+        } catch (std::exception const& e) {
+          // Local shard prepare agrees failures before any launch. Resource
+          // admission can fail (e.g. pin/NUMA limits); the caller remains
+          // usable.
+          evidence.correct = false;
+          evidence.model.eligible = false;
+          evidence.model.reason +=
+              std::string("; preparation failed: ") + e.what();
+          barrier();
+          break;
+        }
+        for (int repeat = 0; repeat < 2; ++repeat)
+          evidence.correct &=
+              block(*executor, probe, request, seed, evidence.samples, graph);
+        executor.reset();
+        barrier();
+        if (!block(*options.fallback.backend, probe, request, seed,
+                   evidence.baselineSamples, graph))
+          throw std::runtime_error(
+              "caller fallback failed after shard teardown");
+      }
+      evidence.qualified =
+          qualifiedLocalBackend(evidence.baselineSamples, evidence.samples,
+                                evidence.correct) == LocalBackend::Host;
+      int promote = context.rank == 0 && evidence.qualified &&
+                    median(evidence.samples) < best;
+      control->broadcast(&promote, sizeof(promote));
+      if (promote) {
+        best = median(evidence.samples);
+        winningTrial = selection.trials.size();
+        selection.selected = std::move(plan);
+      }
+      selection.trials.push_back(std::move(evidence));
+    }
+    if (selection.selected) {
+      selection.legacy = std::make_shared<LocalSelection>(result);
+      auto const& winner = selection.trials.at(winningTrial);
+      // Keep the legacy backend-to-samples indexing contract. Detailed
+      // evidence retains the direct baseline separately and names the plan.
+      bool mapped = selection.selected->plan.localStorage ==
+                    ShardLocalStorage::MappedHost;
+      result.backend = mapped ? LocalBackend::Host : LocalBackend::Peer;
+      if (mapped)
+        result.hostEligible = result.hostCorrect = true;
+      else
+        result.peerEligible = true;
+      size_t slot = mapped ? 1 : 0;
+      result.candidateCorrect[slot] = winner.correct;
+      result.samples[slot] = winner.samples;
+      result.samples[size_t(LocalBackend::Fallback)] = winner.baselineSamples;
+      result.fallbackSamples[slot] = winner.baselineSamples;
+      if (!mapped)
+        result.peerResourceEstimateUs =
+            winner.model.estimated ? winner.model.microseconds : -1;
+      result.executorIdentity += ";" + selection.selected->plan.id;
+    }
+    shardResults[plans.size()] = std::move(selection);
+  }
   LocalSelection prepareFallback(LocalRequest const& request, bool peerEligible,
                                  bool graph) {
+    shardResults.erase(plans.size());
     LocalSelection result;
     result.request = request;
     result.graph = graph;
@@ -490,12 +826,45 @@ class PreparedLocalRuntime::Impl {
         std::find(treeVotes.begin(), treeVotes.end(), 0) == treeVotes.end();
     if (result.peerPacketEligible)
       result.peerPacketRankOrder = uccl_lite::pairedNumaRankOrder(topology);
+    bool shardEligible = false;
+    if (!fallbackOnly && shardOptions.enabled)
+      for (auto storage :
+           {ShardLocalStorage::Device, ShardLocalStorage::MappedHost,
+            ShardLocalStorage::Hybrid}) {
+        if (storage == ShardLocalStorage::Device ? !options.allowPeer
+                                                 : !options.allowHost)
+          continue;
+        if (storage == ShardLocalStorage::Hybrid &&
+            (!options.allowPeer || !options.allowHost))
+          continue;
+        if (!shardOptions.localStoragePolicies.empty() &&
+            std::find(shardOptions.localStoragePolicies.begin(),
+                      shardOptions.localStoragePolicies.end(),
+                      storage) == shardOptions.localStoragePolicies.end())
+          continue;
+        try {
+          ShardPlanOptions shape;
+          shape.localStorage = storage;
+          shape.peerMask = shardOptions.peerMask;
+          shape.reductionOrder = shardOptions.reductionOrder;
+          auto plan = compilePeerShardPlan(topology, workload(request), shape);
+          shardEligible |=
+              chooseShardPlan(topology, workload(request), graph, {plan})
+                  .candidates[0]
+                  .eligible;
+        } catch (std::invalid_argument const&) {
+        }
+      }
+    auto shardVotes = gather(int(shardEligible));
+    shardEligible =
+        std::find(shardVotes.begin(), shardVotes.end(), 0) == shardVotes.end();
     if (!result.peerEligible && !result.hostEligible &&
-        !result.peerPacketEligible && !result.peerTreeEligible) {
+        !result.peerPacketEligible && !result.peerTreeEligible &&
+        !shardEligible) {
       result.reason = "caller fallback: no alternative requested or supported";
       return result;
     }
-    if (result.peerEligible || result.peerTreeEligible) {
+    if (result.peerEligible || result.peerTreeEligible || shardEligible) {
       resources();
       if (context.rank == 0) {
         auto w = workload(request);
@@ -545,6 +914,7 @@ class PreparedLocalRuntime::Impl {
     host.reset();
     packet.reset();
     tree.reset();
+    shardExecutors.clear();
     barrier();
     Probe probe;
     int allocated = 1;
@@ -597,17 +967,7 @@ class PreparedLocalRuntime::Impl {
           result.fallbackSamples, alternatives, result.candidateCorrect));
     control->broadcast(&choice, sizeof(choice));
     result.backend = LocalBackend(choice);
-    auto needed = [&](LocalBackend kind) {
-      return result.backend == kind ||
-             std::any_of(plans.begin(), plans.end(),
-                         [&](auto const& p) { return p.backend == kind; });
-    };
-    if (needed(LocalBackend::Peer))
-      peer = create(peerStagedBackend(options.dtype));
-    if (needed(LocalBackend::Host)) host = create(hostPacketBackend());
-    if (needed(LocalBackend::PeerPacket)) packet = create(peerPacketBackend());
-    if (needed(LocalBackend::PeerTree))
-      tree = create(peerTreeBackend(options.dtype, treeParents));
+    if (shardEligible) qualifyShards(result, request, probe, graph);
     result.reason =
         result.backend == LocalBackend::Fallback
             ? "caller fallback retained: no robust measured alternative"
@@ -618,7 +978,12 @@ class PreparedLocalRuntime::Impl {
 
 PreparedLocalRuntime::PreparedLocalRuntime(BackendContext context,
                                            LocalPreparationOptions options)
-    : impl_(std::make_unique<Impl>(std::move(context), std::move(options))) {}
+    : PreparedLocalRuntime(std::move(context), std::move(options), {}) {}
+PreparedLocalRuntime::PreparedLocalRuntime(BackendContext context,
+                                           LocalPreparationOptions options,
+                                           ShardPreparationOptions shards)
+    : impl_(std::make_unique<Impl>(std::move(context), std::move(options),
+                                   shards)) {}
 PreparedLocalRuntime::~PreparedLocalRuntime() = default;
 size_t PreparedLocalRuntime::prepare(LocalRequest const& request) {
   return preparePlan(request, false);
@@ -788,7 +1153,7 @@ void PreparedLocalRuntime::enqueue(size_t plan, void const* input, void* output,
     throw std::invalid_argument("prepared local capture is not qualified");
   if (s.recorded && stream != s.lastStream)
     check(cudaStreamWaitEvent(stream, s.done, 0));
-  auto* backend = s.backend(p.backend);
+  auto* backend = s.forPlan(plan);
   if (!backend) throw std::logic_error("prepared backend is absent");
   backend->enqueue(p.request.operation, input, output, p.request.count, stream);
   check(cudaEventRecord(s.done, stream));
@@ -809,8 +1174,7 @@ size_t PreparedLocalRuntime::prepareGraph(LocalRequest const& request,
   auto votes = s.gather(allocated);
   if (std::find(votes.begin(), votes.end(), 0) != votes.end())
     throw std::runtime_error("prepared graph storage allocation failed");
-  size_t executable =
-      s.makeGraph(*s.backend(s.plans[plan].backend), request, input, output);
+  size_t executable = s.makeGraph(*s.forPlan(plan), request, input, output);
   s.graphs.push_back({plan, executable, input, output, true});
   s.preparationValid = true;
   return s.graphs.size() - 1;
@@ -832,8 +1196,7 @@ void PreparedLocalRuntime::launchGraph(size_t graph, cudaStream_t stream) {
     throw std::invalid_argument("owned graph launch rejects external capture");
   if (s.recorded && stream != s.lastStream)
     check(cudaStreamWaitEvent(stream, s.done, 0));
-  s.backend(s.plans[binding.plan].backend)
-      ->launchGraph(binding.executable, stream);
+  s.forPlan(binding.plan)->launchGraph(binding.executable, stream);
   check(cudaEventRecord(s.done, stream));
   s.recorded = true;
   s.lastStream = stream;
@@ -855,7 +1218,7 @@ void PreparedLocalRuntime::releaseGraph(size_t graph) {
           "graph release requires collective idle handle");
   auto& binding = s.graphs[graph];
   if (binding.executable != Impl::absent)
-    s.backend(s.plans[binding.plan].backend)->releaseGraph(binding.executable);
+    s.forPlan(binding.plan)->releaseGraph(binding.executable);
   binding.executable = Impl::absent;
   binding.active = false;
 }
@@ -868,13 +1231,39 @@ void PreparedLocalRuntime::synchronize() {
 LocalSelection const& PreparedLocalRuntime::selection(size_t plan) const {
   return impl_->plans.at(plan);
 }
-bool PreparedLocalRuntime::hostInitialized() const { return bool(impl_->host); }
-bool PreparedLocalRuntime::peerInitialized() const { return bool(impl_->peer); }
+bool PreparedLocalRuntime::hostInitialized() const {
+  if (impl_->host) return true;
+  for (auto const& entry : impl_->shardExecutors)
+    if (impl_->shardResults.at(entry.first).selected->plan.localStorage !=
+        ShardLocalStorage::Device)
+      return true;
+  return false;
+}
+bool PreparedLocalRuntime::peerInitialized() const {
+  return bool(impl_->peer) || plannedPeerInitialized();
+}
 bool PreparedLocalRuntime::peerPacketInitialized() const {
   return bool(impl_->packet);
 }
 bool PreparedLocalRuntime::peerTreeInitialized() const {
   return bool(impl_->tree);
+}
+bool PreparedLocalRuntime::plannedPeerInitialized() const {
+  for (auto const& entry : impl_->shardExecutors)
+    if (impl_->shardResults.at(entry.first).selected->plan.localStorage !=
+        ShardLocalStorage::MappedHost)
+      return true;
+  return false;
+}
+LocalShardSelection const& PreparedLocalRuntime::shardSelection(
+    size_t plan) const {
+  static LocalShardSelection const empty;
+  auto it = impl_->shardResults.find(plan);
+  return it == impl_->shardResults.end() ? empty : it->second;
+}
+LocalShardSelection const& PreparedLocalRuntime::graphShardSelection(
+    size_t graph) const {
+  return shardSelection(impl_->graphs.at(graph).plan);
 }
 bool PreparedLocalRuntime::idle() const {
   return !impl_->recorded || cudaEventQuery(impl_->done) == cudaSuccess;

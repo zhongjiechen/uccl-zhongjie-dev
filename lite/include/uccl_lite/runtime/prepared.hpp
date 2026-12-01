@@ -1,6 +1,7 @@
 #pragma once
 #include "uccl_lite/network_calibration.hpp"
 #include "uccl_lite/runtime/collective_backend.hpp"
+#include "uccl_lite/runtime/shard_selection.hpp"
 
 namespace uccl_lite::runtime {
 struct RuntimeContext {
@@ -25,7 +26,9 @@ enum class RuntimeBackend {
   PeerPacket,
   NetworkHierarchy,
   PeerTree,
-  DirectExchange
+  DirectExchange,
+  PlannedPeer,
+  PlannedDistributed
 };
 struct RankParticipant {
   std::string host, gpu;
@@ -84,6 +87,7 @@ class PreparedRuntime {
  public:
   static NetworkId createUniqueId();
   PreparedRuntime(RuntimeContext context, PreparationOptions options);
+  PreparedRuntime(RuntimeContext, PreparationOptions, ShardPreparationOptions);
   ~PreparedRuntime();
   PreparedRuntime(PreparedRuntime const&) = delete;
   PreparedRuntime& operator=(PreparedRuntime const&) = delete;
@@ -100,6 +104,10 @@ class PreparedRuntime {
   RuntimePlacement const& placement() const;
   PreparedSelection const& selection(size_t plan) const;
   PreparedSelection const& graphSelection(size_t graph) const;
+  // Additive access to the immutable executable plan, for adapters that
+  // reconstruct retained executors after isolated calibration.
+  std::shared_ptr<ShardPlanCandidate const> shardPlan(size_t plan) const;
+  DistributedShardSelection const& networkShardSelection(size_t plan) const;
 
  private:
   class Impl;

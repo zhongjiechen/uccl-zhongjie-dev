@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
@@ -27,6 +28,74 @@ __device__ __forceinline__ void copyVector(void const* input, void* output,
                                            size_t index) {
   reinterpret_cast<uint4*>(output)[index] =
       reinterpret_cast<uint4 const*>(input)[index];
+}
+
+// Aligned peer payload transactions. Volatile vector accesses retain the
+// visibility rules used by credit-based forwarding without issuing one load
+// or store instruction per scalar. The caller owns publication and retirement.
+__device__ __forceinline__ uint4 loadPeerVector(uint32_t const* input) {
+  uint4 value;
+  asm volatile("ld.volatile.global.v4.u32 {%0, %1, %2, %3}, [%4];"
+               : "=r"(value.x), "=r"(value.y), "=r"(value.z), "=r"(value.w)
+               : "l"(input)
+               : "memory");
+  return value;
+}
+__device__ __forceinline__ void storePeerVector(uint32_t* output, uint4 value) {
+  asm volatile("st.volatile.global.v4.u32 [%0], {%1, %2, %3, %4};"
+               :
+               : "l"(output), "r"(value.x), "r"(value.y), "r"(value.z),
+                 "r"(value.w)
+               : "memory");
+}
+__device__ __forceinline__ uint4 addFloatVector(uint4 a, uint4 b) {
+  return make_uint4(
+      __float_as_uint(__fadd_rn(__uint_as_float(a.x), __uint_as_float(b.x))),
+      __float_as_uint(__fadd_rn(__uint_as_float(a.y), __uint_as_float(b.y))),
+      __float_as_uint(__fadd_rn(__uint_as_float(a.z), __uint_as_float(b.z))),
+      __float_as_uint(__fadd_rn(__uint_as_float(a.w), __uint_as_float(b.w))));
+}
+// Four elements, aligned to 4*sizeof(T); BF16 bit-copy and numerical decoding
+// are distinct so gather retains NaN payloads and reductions round only once.
+template <class T>
+__device__ __forceinline__ uint4 loadFour(T const* input, bool bits) {
+  if constexpr (sizeof(T) == 4)
+    return *reinterpret_cast<uint4 const*>(input);
+  else {
+    uint2 packed = *reinterpret_cast<uint2 const*>(input);
+    uint4 value = make_uint4(packed.x & 65535, packed.x >> 16, packed.y & 65535,
+                             packed.y >> 16);
+    if (!bits) {
+      value.x =
+          __float_as_uint(__bfloat162float(__ushort_as_bfloat16(value.x)));
+      value.y =
+          __float_as_uint(__bfloat162float(__ushort_as_bfloat16(value.y)));
+      value.z =
+          __float_as_uint(__bfloat162float(__ushort_as_bfloat16(value.z)));
+      value.w =
+          __float_as_uint(__bfloat162float(__ushort_as_bfloat16(value.w)));
+    }
+    return value;
+  }
+}
+template <class T>
+__device__ __forceinline__ void storeFour(T* output, uint4 value, bool bits) {
+  if constexpr (sizeof(T) == 4)
+    *reinterpret_cast<uint4*>(output) = value;
+  else {
+    if (!bits) {
+      value.x =
+          __bfloat16_as_ushort(__float2bfloat16_rn(__uint_as_float(value.x)));
+      value.y =
+          __bfloat16_as_ushort(__float2bfloat16_rn(__uint_as_float(value.y)));
+      value.z =
+          __bfloat16_as_ushort(__float2bfloat16_rn(__uint_as_float(value.z)));
+      value.w =
+          __bfloat16_as_ushort(__float2bfloat16_rn(__uint_as_float(value.w)));
+    }
+    *reinterpret_cast<uint2*>(output) =
+        make_uint2(value.x | value.y << 16, value.z | value.w << 16);
+  }
 }
 
 template <typename T>

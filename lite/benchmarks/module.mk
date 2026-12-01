@@ -112,6 +112,12 @@ $(BUILD)/uccl_lite_compact_collectives: benchmarks/cpu_router/compact_collective
 # Historical figures are rendered from a verified bundle into a fresh build directory.
 BENCHMARK_SNAPSHOT ?= $(BUILD)/uccl-lite-benchmarks-v1
 
+# Two-series redraw of the full-range data referenced by benchmarks/results.md.
+# Reads the pinned Git object; historical inputs and figures stay under build/.
+.PHONY: collective-comparison-figures
+collective-comparison-figures:
+	PYTHONDONTWRITEBYTECODE=1 $(PYTHON) scripts/plot_markdown_collectives.py --output $(BUILD)/collective-comparison-figures
+
 benchmark-figures: FIGURE_SUITE := all
 
 nccl-dropin-figures: FIGURE_SUITE := nccl-dropin
@@ -217,3 +223,21 @@ pcie-ag-rs-bench: pro6000-ag-rs pro6000-ag-rs-reference
 multinode_host_reduce: $(BUILD)/uccl_lite_multinode_host_reduce
 $(BUILD)/uccl_lite_multinode_host_reduce: benchmarks/collectives/multinode_host_reduce.cu include/uccl_lite/multinode_host_common.cuh | $(BUILD)
 	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude $(MPI_INC) -I$(NCCL_HOME)/include $< -o $@ $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib -Xcompiler=-pthread
+# Exact-request shard/retained/native qualification with the runtime's own
+# unchanged timing and correctness protocol. Artifacts remain under build/.
+.PHONY: shard-runtime-bench
+shard-runtime-bench: $(BUILD)/uccl_lite_shard_runtime_bench
+$(BUILD)/uccl_lite_shard_runtime_bench: benchmarks/collectives/shard_runtime_bench.cu $(BUILD)/integration/libuccl_lite_nccl_prepared.so
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iintegration/nccl_lite/prepared -I$(NCCL_HOME)/include $(MPI_INC) $< -L$(BUILD)/integration -luccl_lite_nccl_prepared -Xlinker=-rpath=$(abspath $(BUILD)/integration) $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib -o $@
+
+# One explicit fabric variant for profiling and quota/chunk comparisons. Uses
+# the prepared runtime's unchanged oracle and the same three-round ABBA scope.
+.PHONY: shard-fabric-bench
+shard-fabric-bench: $(BUILD)/uccl_lite_shard_fabric_bench
+$(BUILD)/uccl_lite_shard_fabric_bench: benchmarks/collectives/shard_fabric_bench.cu src/runtime/qualification.cuh $(BUILD)/runtime/libuccl_lite_prepared.a $(BUILD)/integration/native_fallback.o
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude -Isrc/runtime -Iintegration/nccl_lite/prepared -I$(NCCL_HOME)/include $(MPI_INC) $(IB_INC) $< $(BUILD)/runtime/libuccl_lite_prepared.a $(BUILD)/integration/native_fallback.o $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib $(IB_LIB) -lcuda -Xcompiler=-pthread -ldl -o $@
+
+.PHONY: shard-fabric-trace-bench
+shard-fabric-trace-bench: $(BUILD)/uccl_lite_shard_fabric_trace_bench
+$(BUILD)/uccl_lite_shard_fabric_trace_bench: benchmarks/collectives/shard_fabric_bench.cu src/runtime/qualification.cuh $(BUILD)/collectives/planned_distributed_trace.o $(BUILD)/runtime/libuccl_lite_prepared.a $(BUILD)/integration/native_fallback.o
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -DFLASHINFER_ENABLE_PROFILER -Iinclude -Isrc/runtime -Iintegration/nccl_lite/prepared -I$(NCCL_HOME)/include $(MPI_INC) $(IB_INC) $< $(BUILD)/collectives/planned_distributed_trace.o $(BUILD)/runtime/libuccl_lite_prepared.a $(BUILD)/integration/native_fallback.o $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib $(IB_LIB) -lcuda -Xcompiler=-pthread -ldl -o $@

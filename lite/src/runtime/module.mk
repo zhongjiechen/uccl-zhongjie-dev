@@ -45,6 +45,7 @@ prepared-local-runtime: $(BUILD)/runtime/libuccl_lite_prepared_local.a
 prepared-network-runtime: $(BUILD)/runtime/libuccl_lite_prepared_network.a $(BUILD)/runtime/libuccl_lite_prepared_network.so
 
 PREPARED_NETWORK_OBJECTS = $(BUILD)/runtime/network_selection.o $(BUILD)/runtime/direct_exchange_backend.o $(BUILD)/collectives/direct_exchange.o $(BUILD)/runtime/prepared_network.o $(BUILD)/runtime/network_backend.o $(BUILD)/runtime/network_probe.o $(BUILD)/runtime/rank_permutation.o $(BUILD)/multinode/network_hierarchy.o $(PLANNER_OBJECTS) $(TOPOLOGY_OBJECTS)
+PREPARED_NETWORK_OBJECTS += $(BUILD)/collectives/planned_distributed.o $(BUILD)/runtime/planned_distributed_backend.o
 
 $(BUILD)/runtime/prepared_network.o: src/runtime/prepared_network.cu src/runtime/qualification.cuh src/runtime/network_preflight.hpp
 	mkdir -p $(@D)
@@ -61,6 +62,7 @@ $(BUILD)/runtime/libuccl_lite_prepared_network.so: $(PREPARED_NETWORK_OBJECTS) M
 PREPARED_LOCAL_OBJECTS = $(BUILD)/runtime/prepared_local.o $(BUILD)/runtime/peer_staged_backend.o $(BUILD)/collectives/peer_staged.o $(BUILD)/runtime/host_packet_backend.o $(BUILD)/collectives/host_packet_control.o $(BUILD)/collectives/host_packet_device.o $(BUILD)/cpu_router/cpu_executor.o $(PLANNER_OBJECTS) $(TOPOLOGY_OBJECTS) $(BUILD)/topology/calibration.o
 
 PREPARED_LOCAL_OBJECTS += $(BUILD)/runtime/peer_packet_backend.o $(BUILD)/collectives/peer_packet.o
+PREPARED_LOCAL_OBJECTS += $(BUILD)/runtime/planned_peer_backend.o $(BUILD)/collectives/planned_peer.o
 
 prepared-runtime: $(BUILD)/runtime/libuccl_lite_prepared.a $(BUILD)/runtime/libuccl_lite_prepared.so
 

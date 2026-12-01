@@ -36,6 +36,28 @@ $(BUILD)/collectives/host_packet_control.o: src/collectives/multiprocess_collect
 
 -include $(wildcard $(BUILD)/collectives/*.d)
 
+.PHONY: planned-peer-check
+planned-peer-check: $(BUILD)/uccl_lite_planned_peer_check
+$(BUILD)/collectives/planned_peer.o: src/collectives/planned_peer.cu
+	mkdir -p $(@D)
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Xcompiler=-fPIC $(IB_INC) -c $< -o $@
+$(BUILD)/uccl_lite_planned_peer_check: tests/collectives/planned_peer_check.cu $(BUILD)/collectives/planned_peer.o $(PLANNER_STATIC)
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 $(IB_INC) $< $(BUILD)/collectives/planned_peer.o $(PLANNER_STATIC) $(IB_LIB) -o $@
+
+# Optional FlashInfer timeline probes: dependency and instrumented binaries are
+# kept outside source directories. Production objects do not include the header.
+.PHONY: planned-peer-trace-check
+planned-peer-trace-check: $(BUILD)/uccl_lite_planned_peer_trace_check
+$(BUILD)/profiler-deps/flashinfer/profiler.cuh:
+	mkdir -p $(@D)
+	curl -fsSL https://raw.githubusercontent.com/flashinfer-ai/flashinfer/c15d50bcb39317db9d71ad658131693b67b24183/include/flashinfer/profiler.cuh -o $@.tmp
+	mv $@.tmp $@
+$(BUILD)/collectives/planned_peer_trace.o: src/collectives/planned_peer.cu $(BUILD)/profiler-deps/flashinfer/profiler.cuh
+	mkdir -p $(@D)
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Xcompiler=-fPIC $(IB_INC) -I$(BUILD)/profiler-deps -DFLASHINFER_ENABLE_PROFILER -c $< -o $@
+$(BUILD)/uccl_lite_planned_peer_trace_check: tests/collectives/planned_peer_check.cu $(BUILD)/collectives/planned_peer_trace.o $(PLANNER_STATIC)
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 $(IB_INC) $< $(BUILD)/collectives/planned_peer_trace.o $(PLANNER_STATIC) $(IB_LIB) -o $@
+
 .PHONY: direct-exchange direct-exchange-check
 direct-exchange: $(BUILD)/collectives/libuccl_lite_direct_exchange.a
 direct-exchange-check: $(BUILD)/uccl_lite_direct_exchange_check
@@ -56,3 +78,14 @@ $(BUILD)/runtime/direct_exchange_backend.o: src/runtime/direct_exchange_backend.
 $(BUILD)/runtime/backend_registry_direct.o: src/runtime/backend_registry.cc
 	mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 -fPIC -MMD -MP -DUCCL_LITE_REGISTER_DIRECT_EXCHANGE -Iinclude -I$(CUDA_HOME)/include -c $< -o $@
+.PHONY: planned-distributed-check
+planned-distributed-check: $(BUILD)/uccl_lite_planned_distributed_check
+$(BUILD)/collectives/planned_distributed.o: src/collectives/planned_distributed.cu
+	mkdir -p $(@D)
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Xcompiler=-fPIC $(IB_INC) -c $< -o $@
+$(BUILD)/uccl_lite_planned_distributed_check: tests/collectives/planned_distributed_check.cu $(BUILD)/collectives/planned_distributed.o $(PLANNER_STATIC) $(TOPOLOGY_STATIC)
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 $(IB_INC) $(MPI_INC) $< $(BUILD)/collectives/planned_distributed.o $(PLANNER_STATIC) $(TOPOLOGY_STATIC) $(IB_LIB) $(MPI_LIB) -Xcompiler=-pthread -o $@
+
+$(BUILD)/collectives/planned_distributed_trace.o: src/collectives/planned_distributed.cu $(BUILD)/profiler-deps/flashinfer/profiler.cuh
+	mkdir -p $(@D)
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Xcompiler=-fPIC $(IB_INC) -I$(BUILD)/profiler-deps -DFLASHINFER_ENABLE_PROFILER -c $< -o $@

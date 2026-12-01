@@ -2,9 +2,10 @@
 #include "uccl_lite/network_calibration.hpp"
 #include "uccl_lite/planner.hpp"
 #include "uccl_lite/runtime/collective_backend.hpp"
+#include "uccl_lite/runtime/shard_selection.hpp"
 
 namespace uccl_lite::runtime {
-enum class NetworkBackend { Caller, Hierarchy, DirectExchange };
+enum class NetworkBackend { Caller, Hierarchy, DirectExchange, Shards };
 struct DirectNetworkEvidence {
   std::map<std::string, size_t> traffic;
   PlanEstimate model;
@@ -66,19 +67,32 @@ class PreparedNetworkRuntime {
   static NetworkId createUniqueId();
   PreparedNetworkRuntime(BackendContext context,
                          NetworkPreparationOptions options);
+  PreparedNetworkRuntime(BackendContext, NetworkPreparationOptions,
+                         ShardPreparationOptions);
   ~PreparedNetworkRuntime();
   PreparedNetworkRuntime(PreparedNetworkRuntime const&) = delete;
   PreparedNetworkRuntime& operator=(PreparedNetworkRuntime const&) = delete;
   size_t prepare(CollectiveRequest const& request);
+  // Owned bindings; graph and eager admission/cache domains are independent.
+  // Bound buffers must outlive the graph, including later idle preparations.
+  size_t prepareGraph(CollectiveRequest const&, void const* input,
+                      void* output);
+  void launchGraph(size_t graph, cudaStream_t stream);
+  void releaseGraph(size_t graph);
+  NetworkSelection const& graphSelection(size_t graph) const;
+  DistributedShardSelection const& graphShardSelection(size_t graph) const;
   void enqueue(size_t plan, void const* input, void* output,
                cudaStream_t stream);
   void synchronize();
   bool idle() const;
   bool networkInitialized() const;
   NetworkSelection const& selection(size_t plan) const;
+  DistributedShardSelection const& shardSelection(size_t plan) const;
 
  private:
   class Impl;
   std::unique_ptr<Impl> impl_;
+  size_t preparePlan(CollectiveRequest const&, bool graph,
+                     bool bindingsValid = true);
 };
 }  // namespace uccl_lite::runtime

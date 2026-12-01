@@ -6,6 +6,23 @@ PLANNER_OBJECTS += $(BUILD)/planner/measured_network_plan.o
 PLANNER_OBJECTS += $(BUILD)/planner/network_cache.o
 PLANNER_OBJECTS += $(BUILD)/planner/overlap_model.o
 PLANNER_OBJECTS += $(BUILD)/planner/direct_plan.o
+PLANNER_OBJECTS += $(BUILD)/planner/shard_plan.o
+
+planner-check: $(BUILD)/uccl_lite_shard_plan_check
+$(BUILD)/uccl_lite_shard_plan_check: tests/planner/shard_plan_check.cc $(PLANNER_STATIC)
+	$(CXX) -O2 -std=c++17 -Iinclude $< $(PLANNER_STATIC) -o $@
+
+# Compile a client against the unmodified pre-extension API and link it to
+# today's library. Header-size checks alone would miss return/value ABI bugs.
+.PHONY: planner-abi-check
+planner-abi-check: $(PLANNER_STATIC)
+	mkdir -p $(BUILD)/planner-abi/include/uccl_lite
+	git show 430dcfe8188c50f19415eb8199df2ab21893a2ee:lite/include/uccl_lite/planner.hpp > $(BUILD)/planner-abi/include/uccl_lite/planner.hpp
+	git show 430dcfe8188c50f19415eb8199df2ab21893a2ee:lite/include/uccl_lite/topology.hpp > $(BUILD)/planner-abi/include/uccl_lite/topology.hpp
+	git show 430dcfe8188c50f19415eb8199df2ab21893a2ee:lite/include/uccl_lite/collective_types.hpp > $(BUILD)/planner-abi/include/uccl_lite/collective_types.hpp
+	git show 430dcfe8188c50f19415eb8199df2ab21893a2ee:lite/tests/planner/planner_check.cc > $(BUILD)/planner-abi/client.cc
+	$(CXX) -O2 -std=c++17 -I$(BUILD)/planner-abi/include $(BUILD)/planner-abi/client.cc $(PLANNER_STATIC) -o $(BUILD)/planner-abi/client
+	$(BUILD)/planner-abi/client
 
 .PHONY: planner planner-check
 planner: $(PLANNER_STATIC)

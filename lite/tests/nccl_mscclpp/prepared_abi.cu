@@ -108,6 +108,8 @@ int main(int argc, char** argv) {
             "prepared-ABI-check;test-fixture-if-native-shim";
         options.capacityBytes = 1UL << 20;
         options.dtype = ncclFloat32;
+        if (std::getenv("UCCL_LITE_ABI_TEST_PEER_SHARDS"))
+          options.flags |= UCCL_LITE_PEER_SHARDS_ONLY;
         if (mode == "fallback") options.flags |= UCCL_LITE_FALLBACK_ONLY;
         if (mode != "ordinary" && mode != "fallback")
           options.flags &=
@@ -138,6 +140,9 @@ int main(int argc, char** argv) {
                 "initialization did not automatically prepare");
       if (!rank) std::cout << "PREPARED " << first << '\n';
       bool accelerated = first.find("\"admitted\":true") != std::string::npos;
+      if (std::getenv("UCCL_LITE_ABI_TEST_PEER_SHARDS"))
+        require(first.find("\"core_backend\":7") != std::string::npos,
+                "shard-only ABI fixture did not select an executable plan");
       if (mode != "ordinary" && mode != "fallback")
         require(accelerated,
                 "delayed-native fixture did not admit whole ABI path");

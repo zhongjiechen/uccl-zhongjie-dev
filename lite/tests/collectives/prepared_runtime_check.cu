@@ -1,17 +1,52 @@
+#include "mixed_fixture.hpp"
 #include "native_fallback.hpp"
 #include "scalar_oracle.cuh"
 #include "uccl_lite/local_plan.hpp"
 #include "uccl_lite/runtime/prepared.hpp"
 #include <chrono>
+#include <csignal>
+#include <cstdio>
 #include <iostream>
 #include <thread>
 #include <mpi.h>
+#include <sys/resource.h>
 using namespace uccl_lite;
 using namespace uccl_lite::runtime;
 using scalar_test::check;
 void nativeCheck(ncclResult_t r) {
   if (r != ncclSuccess) throw std::runtime_error(ncclGetErrorString(r));
 }
+// Process-local, temporary failure of shared-file creation. The native
+// communicator is warmed before entering this scope; its oracle is unchanged.
+class DenySharedFileGrowth {
+  rlimit previous{};
+  struct sigaction signal {};
+
+ public:
+  DenySharedFileGrowth() {
+    if (getrlimit(RLIMIT_FSIZE, &previous))
+      throw std::runtime_error("read file-size limit");
+    struct sigaction ignored {};
+    ignored.sa_handler = SIG_IGN;
+    sigemptyset(&ignored.sa_mask);
+    if (sigaction(SIGXFSZ, &ignored, &signal))
+      throw std::runtime_error("install file-size failure handler");
+    auto restricted = previous;
+    restricted.rlim_cur = 0;
+    if (setrlimit(RLIMIT_FSIZE, &restricted)) {
+      sigaction(SIGXFSZ, &signal, nullptr);
+      throw std::runtime_error("set temporary file-size limit");
+    }
+  }
+  ~DenySharedFileGrowth() {
+    setrlimit(RLIMIT_FSIZE, &previous);
+    sigaction(SIGXFSZ, &signal, nullptr);
+    clearerr(stdout);
+    clearerr(stderr);
+    std::cout.clear();
+    std::cerr.clear();
+  }
+};
 template <class F>
 void rejects(F f) {
   bool rejected = false;
@@ -54,7 +89,8 @@ __global__ void skew() {
   }
 }
 void graphChecks(PreparedRuntime& runtime, int rank, int ranks,
-                 std::array<cudaStream_t, 2> streams, bool forced) {
+                 std::array<cudaStream_t, 2> streams, bool forced,
+                 bool shards) {
   constexpr size_t count = 64, guard = 64, extent = count + 2 * guard;
   float *a, *b, *c;
   check(cudaMalloc(&a, extent * 4));
@@ -64,16 +100,31 @@ void graphChecks(PreparedRuntime& runtime, int rank, int ranks,
                             std::vector<RankBufferLayout>(ranks, {false, 256})};
   auto ab = runtime.prepareGraph(request, a + guard, b + guard);
   auto bc = runtime.prepareGraph(request, b + guard, c + guard);
+  if (shards &&
+      (runtime.graphSelection(ab).backend != RuntimeBackend::PlannedPeer ||
+       runtime.graphSelection(bc).backend != RuntimeBackend::PlannedPeer))
+    throw std::runtime_error("test delay did not qualify owned shard graphs");
   auto eager = runtime.prepare(request);
   auto fallback = request;
   fallback.fallbackOnly = true;
   auto native = runtime.prepare(fallback);
   if (!runtime.graphSelection(ab).graph || runtime.selection(eager).graph)
     throw std::runtime_error("execution modes share admission");
-  if (runtime.placement().domain != RuntimeDomain::Local &&
-      runtime.graphSelection(ab).backend != RuntimeBackend::Caller)
-    throw std::runtime_error(
-        "distributed eager evidence admitted a graph candidate");
+  if (runtime.placement().domain == RuntimeDomain::Distributed) {
+    auto const& selection = runtime.graphSelection(ab);
+    if (forced && selection.backend != RuntimeBackend::PlannedDistributed)
+      throw std::runtime_error("test delay did not qualify distributed graph");
+    if (selection.backend != RuntimeBackend::Caller) {
+      bool measured = false;
+      for (auto const& c : selection.candidates)
+        measured |= c.backend == selection.backend && c.eligible && c.correct &&
+                    qualifiedLocalBackend(c.baselineSamples, c.samples,
+                                          c.correct) == LocalBackend::Host;
+      if (!measured)
+        throw std::runtime_error(
+            "distributed graph has no independent graph evidence");
+    }
+  }
   if (forced && runtime.selection(eager).backend == RuntimeBackend::Caller)
     throw std::runtime_error("test delay did not qualify an eager alternative");
   if (ranks > 1) {
@@ -141,6 +192,13 @@ void graphChecks(PreparedRuntime& runtime, int rank, int ranks,
 template <class Bits>
 void run(int rank, int ranks, int localRank, int localRanks, int hosts,
          char const* library, std::string mode, ScalarType dtype) {
+  bool hostOnly = mode == "host-shards" || mode == "host-ce";
+  bool mixedOnly = mode == "mixed-shards" || mode == "mixed-ce";
+  bool copyOnly =
+      mode == "ce-shards" || mode == "host-ce" || mode == "mixed-ce";
+  bool shardOnly = mode == "shards" || mode == "partial-shards" || hostOnly ||
+                   copyOnly || mixedOnly;
+  bool partial = mode == "partial-shards" || hostOnly || mixedOnly;
   int visible;
   check(cudaGetDeviceCount(&visible));
   int device = visible == 1 ? 0 : localRanks - 1 - localRank;
@@ -171,7 +229,7 @@ void run(int rank, int ranks, int localRank, int localRanks, int hosts,
         mode == "instrumented" ? "unified-memcheck-correctness-only"
                                : "unified-check",
         dtype);
-    if (mode == "transitions" || mode == "tree") {
+    if (mode == "transitions" || mode == "tree" || shardOnly) {
       options.fallback.backend =
           std::make_shared<Delayed>(options.fallback.backend);
       options.fallback.identity += ";test-only-3ms-delay";
@@ -182,7 +240,43 @@ void run(int rank, int ranks, int localRank, int localRanks, int hosts,
       options.allowHost = false;
       options.allowNetwork = false;
     }
-    PreparedRuntime runtime(context, options);
+    ShardPreparationOptions shardPolicy;
+    if (hosts > 1 && mode == "transitions") {
+      shardPolicy.maxCandidates = 4;
+      if (std::getenv("UCCL_LITE_TEST_HOST_BRIDGES")) {
+        shardPolicy.localStoragePolicies = {ShardLocalStorage::Hybrid};
+        shardPolicy.peerMask = sameNumaPeerConstraint(device, ranks);
+      }
+    }
+    if (mode == "tree")
+      shardPolicy.enabled = false;  // Retained tree regression.
+    if (shardOnly) {
+      options.allowPeerDirect = options.allowPeerTree = false;
+      options.allowPeerPacket = options.allowHost = options.allowNetwork =
+          false;
+      shardPolicy.reductionOrder =
+          partial ? ReductionOrder::Reassociate : ReductionOrder::SourceOrder;
+    }
+    if (hostOnly) {
+      if (hosts != 1 || dtype != ScalarType::Float32)
+        throw std::invalid_argument("host-shards fixture requires local FP32");
+      options.allowPeer = false;
+      options.allowHost = true;
+      shardPolicy.maxCandidates = 6;
+    }
+    if (copyOnly) {
+      shardPolicy.localProtocols = {Protocol::BulkCopy};
+      shardPolicy.maxCandidates = 6;
+    }
+    if (mixedOnly) {
+      if (hosts != 1 || dtype != ScalarType::Float32)
+        throw std::invalid_argument("mixed fixture requires local FP32");
+      options.allowPeer = options.allowHost = true;
+      shardPolicy.localStoragePolicies = {ShardLocalStorage::Hybrid};
+      shardPolicy.peerMask = sameNumaPeerConstraint(device, ranks);
+      shardPolicy.maxCandidates = 9;
+    }
+    PreparedRuntime runtime(context, options, shardPolicy);
     CollectiveRequest invalid{
         NetworkOperation::AllReduce, 64,
         std::vector<RankBufferLayout>(ranks, {false, unsigned(sizeof(Bits))})};
@@ -196,6 +290,51 @@ void run(int rank, int ranks, int localRank, int localRanks, int hosts,
     if (runtime.acceleratedResourcesInitialized() ||
         options.fallback.backend->initialized())
       throw std::runtime_error("invalid request initialized resources");
+    if (hostOnly && lifetime == 0) {
+      scalar_test::exercise<Bits>(
+          3, 64, false, unsigned(sizeof(Bits)), rank, ranks, streams,
+          [&](int, void const* in, void* out, size_t count,
+              cudaStream_t stream) {
+            nativeCheck(ncclAllReduce(in, out, count, ncclFloat32, ncclSum,
+                                      native, stream));
+          });
+      auto deniedContext = context;
+      if (!rank) deniedContext.id = PreparedRuntime::createUniqueId();
+      MPI_Bcast(deniedContext.id.data(), deniedContext.id.size(), MPI_BYTE, 0,
+                MPI_COMM_WORLD);
+      PreparedRuntime denied(deniedContext, options, shardPolicy);
+      CollectiveRequest request{NetworkOperation::AllReduce, 64,
+                                std::vector<RankBufferLayout>(
+                                    ranks, {false, unsigned(sizeof(Bits))})};
+      size_t plan;
+      {
+        DenySharedFileGrowth limit;
+        plan = denied.prepare(request);
+      }
+      if (denied.selection(plan).backend != RuntimeBackend::Caller ||
+          denied.acceleratedResourcesInitialized())
+        throw std::runtime_error(
+            "host allocation failure retained resources or selected a "
+            "candidate");
+      bool attempted = false;
+      for (auto const& candidate : denied.selection(plan).candidates)
+        attempted |= candidate.backend == RuntimeBackend::PlannedPeer &&
+                     !candidate.eligible &&
+                     candidate.resourceModelReason.find("preparation failed") !=
+                         std::string::npos;
+      if (!attempted)
+        throw std::runtime_error(
+            "host allocation failure path was not exercised");
+      scalar_test::exercise<Bits>(
+          3, 64, false, unsigned(sizeof(Bits)), rank, ranks, streams,
+          [&](int, void const* in, void* out, size_t, cudaStream_t stream) {
+            denied.enqueue(plan, in, out, stream);
+          });
+      denied.synchronize();
+      if (!rank)
+        std::cout << "PASS: failed host allocation retained a working caller "
+                     "without accelerated resources\n";
+    }
     std::vector<size_t> plans;
     for (size_t count : {64UL, 257UL, 4096UL})
       for (int layout = 0; layout < 2; ++layout)
@@ -218,15 +357,35 @@ void run(int rank, int ranks, int localRank, int localRanks, int hosts,
           if (mode == "tree" && choice.backend != RuntimeBackend::PeerTree)
             throw std::runtime_error(
                 "test delay did not qualify the sole tree alternative");
+          if ((shardOnly) && (choice.backend != RuntimeBackend::PlannedPeer ||
+                              !runtime.shardPlan(plan)))
+            throw std::runtime_error(
+                "test delay did not qualify executable shards");
+          if (hostOnly && (runtime.shardPlan(plan)->plan.localStorage !=
+                               ShardLocalStorage::MappedHost ||
+                           !runtime.shardPlan(plan)->plan.peerEdges.empty()))
+            throw std::runtime_error(
+                "host-only preparation admitted a peer plan");
+          if (copyOnly &&
+              runtime.shardPlan(plan)->plan.protocol != Protocol::BulkCopy)
+            throw std::runtime_error(
+                "copy-only preparation admitted a different protocol");
           if (choice.graph)
             throw std::runtime_error("eager request reused graph evidence");
+          if (mixedOnly && runtime.shardPlan(plan)->plan.localStorage !=
+                               ShardLocalStorage::Hybrid)
+            throw std::runtime_error(
+                "mixed preparation did not retain both local transports");
           if (choice.backend != RuntimeBackend::Caller) {
             bool justified = false;
+            auto selectedShard = runtime.shardPlan(plan);
             for (auto const& c : choice.candidates)
-              if (c.backend == choice.backend)
-                justified = c.eligible && c.correct &&
-                            qualifiedLocalBackend(c.baselineSamples, c.samples,
-                                                  true) == LocalBackend::Host;
+              if (c.backend == choice.backend &&
+                  (!selectedShard ||
+                   c.resourceModelIdentity == selectedShard->plan.id))
+                justified |= c.eligible && c.correct &&
+                             qualifiedLocalBackend(c.baselineSamples, c.samples,
+                                                   true) == LocalBackend::Host;
             if (!justified)
               throw std::runtime_error("unified choice lacks paired evidence");
           }
@@ -262,7 +421,8 @@ void run(int rank, int ranks, int localRank, int localRanks, int hosts,
     }
     if (dtype == ScalarType::Float32)
       graphChecks(runtime, rank, ranks, streams,
-                  mode == "transitions" || mode == "tree");
+                  mode == "transitions" || mode == "tree" || shardOnly,
+                  shardOnly);
     runtime.synchronize();
   }
   scalar_test::exercise<Bits>(
@@ -293,11 +453,15 @@ int main(int argc, char** argv) {
     if (argc != 4)
       throw std::invalid_argument(
           "NATIVE_LIBRARY "
-          "automatic|fallback|hidden|transitions|instrumented|tree "
+          "automatic|fallback|hidden|transitions|instrumented|tree|shards|"
+          "partial-shards|host-shards|ce-shards|host-ce|mixed-shards|mixed-ce "
           "fp32|fp16");
     std::string mode = argv[2], type = argv[3];
     if (mode != "automatic" && mode != "fallback" && mode != "hidden" &&
-        mode != "transitions" && mode != "instrumented" && mode != "tree")
+        mode != "transitions" && mode != "instrumented" && mode != "tree" &&
+        mode != "shards" && mode != "partial-shards" && mode != "host-shards" &&
+        mode != "ce-shards" && mode != "host-ce" && mode != "mixed-shards" &&
+        mode != "mixed-ce")
       throw std::invalid_argument("invalid mode");
     if (mode == "tree" && (type != "fp32" || hosts != 1 || ranks < 2))
       throw std::invalid_argument("tree fixture requires local FP32 ranks");

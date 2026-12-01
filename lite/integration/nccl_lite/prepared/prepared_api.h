@@ -28,7 +28,13 @@ enum {
   UCCL_LITE_ALLOW_PEER_PACKET = 1u << 2,
   UCCL_LITE_ALLOW_NETWORK = 1u << 3,
   UCCL_LITE_PROBE_RESOURCES = 1u << 4,
-  UCCL_LITE_FALLBACK_ONLY = 1u << 5
+  UCCL_LITE_FALLBACK_ONLY = 1u << 5,
+  // Opt in to deterministic FP32 partial-sum trees. Default shard reductions
+  // retain ascending source order. BF16 still rounds only at final output.
+  UCCL_LITE_ALLOW_REASSOCIATE = 1u << 6,
+  // Restrict GPU peer candidates to executable shards. Native/host/network
+  // policies are unchanged; correctness and timing qualification still apply.
+  UCCL_LITE_PEER_SHARDS_ONLY = 1u << 7
 };
 typedef struct {
   size_t structSize;
