@@ -1,6 +1,7 @@
 #pragma once
 #include "uccl_lite/network_calibration.hpp"
 #include "uccl_lite/runtime/collective_backend.hpp"
+#include "uccl_lite/runtime/preparation_policy.hpp"
 #include "uccl_lite/runtime/shard_selection.hpp"
 
 namespace uccl_lite::runtime {
@@ -78,16 +79,22 @@ struct PreparationOptions {
 };
 // One process per participating GPU, 1..32 logical ranks. The caller supplies
 // its ready baseline and actual rank/device, not host counts or GPU groups.
-// Collective prepare discovers placement and dispatches to the appropriate
-// qualified selector. Multi-host partial views may qualify direct exchange;
+// Default prepare discovers placement and consumes matching offline evidence;
+// a miss retains the caller. Explicit Calibrate policy runs the selectors.
+// Multi-host partial views may qualify direct exchange;
 // single-host partial views retain the caller baseline.
 // All calls are host-serialized. Preparation/release require idle execution,
 // closed native groups and no external capture. Enqueue never discovers/tunes.
 class PreparedRuntime {
  public:
   static NetworkId createUniqueId();
+  // Runtime control only. Uses the configured IPv4 interface with framed
+  // host control; legacy transport IDs remain accepted by the constructor.
+  static NetworkId createControlId();
   PreparedRuntime(RuntimeContext context, PreparationOptions options);
   PreparedRuntime(RuntimeContext, PreparationOptions, ShardPreparationOptions);
+  PreparedRuntime(RuntimeContext, PreparationOptions, ShardPreparationOptions,
+                  PreparationPolicy);
   ~PreparedRuntime();
   PreparedRuntime(PreparedRuntime const&) = delete;
   PreparedRuntime& operator=(PreparedRuntime const&) = delete;

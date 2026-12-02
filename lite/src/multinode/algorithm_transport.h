@@ -85,13 +85,20 @@ class GpuTransport {
       auto synchronized = cudaDeviceSynchronize();
       if (synchronized != cudaSuccess)
         throw std::runtime_error(cudaGetErrorString(synchronized));
-      localProxy = std::make_shared<mscclpp::ProxyService>();
+      // Direct local kernels do not submit work to a local DMA proxy. Avoid
+      // constructing its FIFO, three unused port channels and semaphores.
+      if (!localDma && !direct)
+        throw std::invalid_argument(
+            "local transport requires DMA or direct channels");
+      if (localDma) localProxy = std::make_shared<mscclpp::ProxyService>();
       ibProxy = std::make_shared<mscclpp::ProxyService>();
       std::array<std::shared_future<mscclpp::Semaphore>, 4> semaphores;
       for (int i = 0; i < 4; ++i)
-        semaphores[i] =
-            comm.buildSemaphore(connections_[i], peers[i], i < 3 ? 300 : 302);
+        if (i == 3 || localDma)
+          semaphores[i] =
+              comm.buildSemaphore(connections_[i], peers[i], i < 3 ? 300 : 302);
       for (int i = 0; i < 4; ++i) {
+        if (i < 3 && !localDma) continue;
         auto proxy = i < 3 ? localProxy : ibProxy;
         auto semaphore = proxy->addSemaphore(semaphores[i].get());
         auto local = proxy->addMemory(i < 3 ? localMemory_ : ibMemory_);
@@ -111,11 +118,13 @@ class GpuTransport {
             ibProxy->portChannel(sem, remote, local));
         duplicateIb = extra_->deviceHandle();
       }
-      localSend = channels_[0]->deviceHandle();
-      localRecv = channels_[1]->deviceHandle();
+      if (localDma) {
+        localSend = channels_[0]->deviceHandle();
+        localRecv = channels_[1]->deviceHandle();
+        for (int i = 0; i < 3; ++i)
+          localAg.c[peers[i] - nodeBase] = channels_[i]->deviceHandle();
+      }
       ib = channels_[3]->deviceHandle();
-      for (int i = 0; i < 3; ++i)
-        localAg.c[peers[i] - nodeBase] = channels_[i]->deviceHandle();
       if (direct) {
         auto status = cudaMalloc(&directSent_, 3 * sizeof(uint64_t));
         if (status != cudaSuccess)

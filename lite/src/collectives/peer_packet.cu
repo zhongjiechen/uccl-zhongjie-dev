@@ -1,6 +1,8 @@
 // Initial four-process FP32 backend for the shared strict NCCL adapter.
 // Explicit candidate only; performance qualification is separate.
+#include "uccl_lite/bootstrap/control.hpp"
 #include "uccl_lite/collectives/peer_packet.hpp"
+#include "uccl_lite/cuda_device_info.hpp"
 #ifdef UCCL_LITE_LOCAL_HOST_REPLICA
 #include "local_host_copy.h"
 #endif
@@ -30,6 +32,41 @@
 
 namespace uccl_lite {
 namespace {
+class PacketBootstrap {
+  std::shared_ptr<bootstrap::HostControl> control;
+  std::array<int, 4> order;
+  int rank_;
+  std::vector<char> scratch;
+
+ public:
+  PacketBootstrap(std::shared_ptr<bootstrap::HostControl> c,
+                  std::array<int, 4> executionOrder)
+      : control(std::move(c)), order(executionOrder), rank_(-1) {
+    auto sorted = order;
+    std::sort(sorted.begin(), sorted.end());
+    if (!control || control->ranks() != 4 ||
+        sorted != std::array<int, 4>{0, 1, 2, 3})
+      throw std::invalid_argument("invalid peer packet control mapping");
+    for (int r = 0; r < 4; ++r)
+      if (order[r] == control->rank()) rank_ = r;
+  }
+  int rank() const { return rank_; }
+  void allGather(void* data, int bytes) {
+    if (!data || bytes <= 0 || bytes > (1 << 18))
+      throw std::invalid_argument("invalid peer packet control extent");
+    scratch.resize(size_t(bytes) * 4);
+    auto* out = static_cast<char*>(data);
+    control->allGather(out + size_t(rank_) * bytes, scratch.data(), bytes);
+    for (int r = 0; r < 4; ++r)
+      std::memcpy(out + size_t(r) * bytes,
+                  scratch.data() + size_t(order[r]) * bytes, bytes);
+  }
+  void barrier() {
+    int ready = 1;
+    std::array<int, 4> values;
+    control->allGather(&ready, values.data(), sizeof(ready));
+  }
+};
 void check(cudaError_t status) {
   if (status != cudaSuccess)
     throw std::runtime_error(cudaGetErrorString(status));
@@ -2018,11 +2055,11 @@ class PeerPacketCollectives::Impl {
   NetworkId id;
   int rank, device;
   size_t capacity;
+  unsigned operations = 7;
   std::array<int, 2> numaNodes;
-  std::shared_ptr<mscclpp::TcpBootstrap> bootstrap;
+  std::shared_ptr<PacketBootstrap> bootstrap;
   Peers peers{};
 #ifdef UCCL_LITE_LOCAL_HOST_AG
-  std::unique_ptr<mscclpp::Communicator> hostCommunicator;
   std::unique_ptr<multinode::SharedHostPackets> hostPackets;
 #ifdef UCCL_LITE_LOCAL_AG_HOST_READY
   std::unique_ptr<multinode::SharedHostPackets> hostReadyPackets;
@@ -3292,26 +3329,45 @@ PeerPacketCollectives::PeerPacketCollectives(NetworkId id, int rank, int device,
 void PeerPacketCollectives::prepare() {
   auto& s = *impl_;
   if (s.ready) return;
+  auto control = std::make_shared<bootstrap::HostControl>(
+      "127.0.0.1", s.id.data(), s.id.size(), s.rank, 4, 120000);
+  prepare(std::move(control), {0, 1, 2, 3});
+}
+void PeerPacketCollectives::prepare(
+    std::shared_ptr<bootstrap::HostControl> control,
+    std::array<int, 4> executionOrder, unsigned operations) {
+  auto& s = *impl_;
+  if (s.ready) return;
   check(cudaSetDevice(s.device));
-  s.bootstrap = std::make_shared<mscclpp::TcpBootstrap>(s.rank, 4);
-  s.bootstrap->initialize(s.id, 120);
+  if (!operations || (operations & ~7u))
+    throw std::invalid_argument("invalid peer packet operation set");
+  s.operations = operations;
+  s.bootstrap =
+      std::make_shared<PacketBootstrap>(std::move(control), executionOrder);
+  if (s.bootstrap->rank() != s.rank)
+    throw std::invalid_argument("peer packet execution/control rank mismatch");
 #ifdef UCCL_LITE_LOCAL_DRIVER_TREE
-  check(cudaGetFuncBySymbol(&s.treeFunction,
-                            reinterpret_cast<void const*>(treePacket)));
+  if (s.operations & 4u)
+    check(cudaGetFuncBySymbol(&s.treeFunction,
+                              reinterpret_cast<void const*>(treePacket)));
 #endif
 #ifdef UCCL_LITE_LOCAL_AG_SHARED_INPUT
   check(cudaFuncSetAttribute(
       serialCollect, cudaFuncAttributeMaxDynamicSharedMemorySize, 64 << 10));
 #endif
 #ifdef UCCL_LITE_LOCAL_HOST_AG
-  s.hostCommunicator = std::make_unique<mscclpp::Communicator>(s.bootstrap);
-  size_t packetBytes = std::min(s.capacity / 4, size_t(1) << 20);
+  // AR/RS use the control words but never the AG host payload. Keep the
+  // identical control layout while avoiding a 96-MiB payload registration
+  // for a communicator prepared only for reductions.
+  bool gatherPayload = s.operations & 1u;
+  size_t packetBytes =
+      std::min(s.capacity / 4, gatherPayload ? size_t(1) << 20 : size_t(16));
   s.hostPackets = std::make_unique<multinode::SharedHostPackets>(
-      *s.hostCommunicator, s.rank, packetBytes, s.device, s.numaNodes);
+      *s.bootstrap, s.rank, packetBytes, s.device, s.numaNodes);
 #ifdef UCCL_LITE_LOCAL_AG_HOST_READY
   // Separate control allocation: no collision with host-payload or ring fields.
   s.hostReadyPackets = std::make_unique<multinode::SharedHostPackets>(
-      *s.hostCommunicator, s.rank, 16, s.device, s.numaNodes);
+      *s.bootstrap, s.rank, 16, s.device, s.numaNodes);
 #ifdef UCCL_LITE_LOCAL_RS_TILE_PUBLICATION
   if (4096 + 2 * 3 * kRingTiles * 64 > s.hostReadyPackets->bytes())
     throw std::runtime_error(
@@ -3329,7 +3385,8 @@ void PeerPacketCollectives::prepare() {
   // Four local ranks have no network rows. Reuse that payload space for two
   // banks of two local source rows per NUMA region. The original storage,
   // registration, control layout and capacity validation stay unchanged.
-  packetBytes = std::min(s.capacity / 4, size_t(4) << 20);
+  packetBytes =
+      std::min(s.capacity / 4, gatherPayload ? size_t(4) << 20 : size_t(16));
   if (HostGather::slots * HostGather::rowsPerGroup * packetBytes >
       s.hostPackets->bytes() - s.hostPackets->payloadOffset(0))
     throw std::runtime_error("local host packet layout exceeds shared storage");
@@ -3361,8 +3418,14 @@ void PeerPacketCollectives::prepare() {
     }
   }
 #endif
-  check(cudaMalloc(&s.peers.data[s.rank],
-                   2 * s.capacity + 4096 + kPacketReserveBytes));
+  // A short allocation tail can make legacy CUDA IPC import much slower for
+  // large arenas. Round the allocation extent; payload, flag and packet
+  // offsets remain unchanged, and the padding is never accessed by kernels.
+  constexpr size_t ipcExtentAlignment = 2UL << 20;
+  size_t arenaBytes = 2 * s.capacity + 4096 + kPacketReserveBytes;
+  arenaBytes = (arenaBytes + ipcExtentAlignment - 1) / ipcExtentAlignment *
+               ipcExtentAlignment;
+  check(cudaMalloc(&s.peers.data[s.rank], arenaBytes));
   s.peers.flags[s.rank] = reinterpret_cast<unsigned long long*>(
       reinterpret_cast<char*>(s.peers.data[s.rank]) + 2 * s.capacity);
   check(cudaMemset(s.peers.flags[s.rank], 0, 4096 + kPacketReserveBytes));
@@ -3384,7 +3447,7 @@ void PeerPacketCollectives::prepare() {
     check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
 #endif
 #ifdef UCCL_LITE_LOCAL_RING_IPC_EVENTS
-  if (s.capacity >= kArRingMinimum) {
+  if (s.capacity >= kArRingMinimum && (s.operations & 6u)) {
 #ifdef UCCL_LITE_LOCAL_HOST_PER_SOURCE
     size_t control = s.hostPackets->payloadOffset(0) - 2048;
 #elif defined(UCCL_LITE_LOCAL_HOST_REPLICA)
@@ -3409,7 +3472,26 @@ void PeerPacketCollectives::prepare() {
             reinterpret_cast<uint64_t*>(base + 64);
       }
     std::array<std::array<cudaIpcEventHandle_t, 6 * kRingTiles>, 4> handles{};
+    size_t eventTiles = kRingTiles;
+#if !defined(UCCL_LITE_LOCAL_RS_RING4M) && \
+    !defined(UCCL_LITE_LOCAL_RS_SPLIT_TAIL)
+    // Every ordinary ring stage handles at most capacity/4 bytes in chunks
+    // of at least 8 MiB. Keep the existing stage/index layout, but create IPC
+    // events only for tiles that a supported request can actually address.
+    // Experimental four-MiB/alternate-stride variants retain the full set.
+    size_t eventCapacity = s.capacity;
+#ifdef UCCL_LITE_LOCAL_RS_HOST_READY
+    // Larger RS calls use GPU readiness words, including their eager
+    // compatibility path. Only the smaller IPC-ring range needs events.
+    if (!(s.operations & 4u))
+      eventCapacity = std::min(eventCapacity,
+                               size_t(UCCL_LITE_LOCAL_RS_HOST_READY_MIN_BYTES));
+#endif
+    eventTiles = std::min<size_t>(
+        kRingTiles, (eventCapacity + (32UL << 20) - 1) / (32UL << 20));
+#endif
     for (size_t i = 0; i < s.ringArrived.size(); ++i) {
+      if (i % kRingTiles >= eventTiles) continue;
       check(cudaEventCreateWithFlags(
           &s.ringArrived[i], cudaEventDisableTiming | cudaEventInterprocess));
       check(cudaIpcGetEventHandle(&handles[s.rank][i], s.ringArrived[i]));
@@ -3418,9 +3500,11 @@ void PeerPacketCollectives::prepare() {
     constexpr int ring[4] = {0, 1, 3, 2};
     int pos = s.rank ^ (s.rank >> 1), prev = ring[(pos + 3) % 4];
     for (size_t i = 0; i < s.ringPrevious.size(); ++i)
-      check(cudaIpcOpenEventHandle(&s.ringPrevious[i], handles[prev][i]));
+      if (i % kRingTiles < eventTiles)
+        check(cudaIpcOpenEventHandle(&s.ringPrevious[i], handles[prev][i]));
 #ifdef UCCL_LITE_LOCAL_HIER_RS
     for (size_t i = 0; i < s.hierarchyPrevious.size(); ++i) {
+      if (i % kRingTiles >= eventTiles) continue;
       int partner = s.rank ^ (i / kRingTiles < 2 ? 1 : 2);
       if (partner == prev)
         s.hierarchyPrevious[i] = s.ringPrevious[i];
@@ -3463,17 +3547,19 @@ void PeerPacketCollectives::prepare() {
           s.hostPackets->mapped(group) + 4096 + slot * 32 * 64);
 #endif
 #ifdef UCCL_LITE_LOCAL_HOST_GPU_PROGRESS
-  int resident = 0;
-  cudaDeviceProp property{};
-  check(cudaGetDeviceProperties(&property, s.device));
-  check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &resident, replicaGatherKernel, 256, 0));
-  if (!property.cooperativeLaunch ||
-      resident * property.multiProcessorCount < 129)
-    throw std::runtime_error(
-        "direct host pipeline exceeds cooperative residency");
+  if (gatherPayload) {
+    int resident = 0;
+    auto property = device_info::launchProperties(s.device);
+    check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
+        &resident, replicaGatherKernel, 256, 0));
+    if (!property.cooperativeLaunch ||
+        resident * property.multiProcessorCount < 129)
+      throw std::runtime_error(
+          "direct host pipeline exceeds cooperative residency");
+  }
 #endif
-  check(cudaMalloc(&s.replicaCounters, sizeof(ReplicaCounters)));
+  if (gatherPayload)
+    check(cudaMalloc(&s.replicaCounters, sizeof(ReplicaCounters)));
 #endif
 #ifdef UCCL_LITE_LOCAL_RS_MEMOP
   if (s.capacity >= (128UL << 20)) {
@@ -3509,8 +3595,7 @@ void PeerPacketCollectives::prepare() {
 #ifdef UCCL_LITE_LOCAL_AG_SEGMENTED
   {
     int resident = 0;
-    cudaDeviceProp property{};
-    check(cudaGetDeviceProperties(&property, s.device));
+    auto property = device_info::launchProperties(s.device);
     check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &resident, segmentedGather, 512, 0));
     if (!property.cooperativeLaunch ||
@@ -3522,8 +3607,7 @@ void PeerPacketCollectives::prepare() {
 #ifdef UCCL_LITE_LOCAL_AG_PULL
   {
     int resident = 0;
-    cudaDeviceProp property{};
-    check(cudaGetDeviceProperties(&property, s.device));
+    auto property = device_info::launchProperties(s.device);
     check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, pullGather,
                                                         256, 0));
     if (!property.cooperativeLaunch ||
@@ -3535,8 +3619,7 @@ void PeerPacketCollectives::prepare() {
 #ifdef UCCL_LITE_LOCAL_AG_HIER_SM
   {
     int resident = 0;
-    cudaDeviceProp property{};
-    check(cudaGetDeviceProperties(&property, s.device));
+    auto property = device_info::launchProperties(s.device);
     check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &resident, hierarchicalGather, 256, 0));
     if (!property.cooperativeLaunch ||
@@ -3553,10 +3636,10 @@ void PeerPacketCollectives::prepare() {
   }
 #endif
 #ifdef UCCL_LITE_LOCAL_RS_HOST_READY
-  if (s.capacity >= UCCL_LITE_LOCAL_RS_HOST_READY_MIN_BYTES) {
+  if ((s.operations & 2u) &&
+      s.capacity >= UCCL_LITE_LOCAL_RS_HOST_READY_MIN_BYTES) {
     int resident = 0;
-    cudaDeviceProp property{};
-    check(cudaGetDeviceProperties(&property, s.device));
+    auto property = device_info::launchProperties(s.device);
     check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
         &resident, ringHostWaitSum, 256, 0));
     if (!property.cooperativeLaunch || !resident)
@@ -3611,7 +3694,8 @@ void PeerPacketCollectives::enqueue(NetworkOperation operation,
   auto& s = *impl_;
   int op = static_cast<int>(operation);
   size_t bytes = count * (op == 2 ? 16 : 4);
-  if (!s.ready || !input || !output || bytes > s.capacity)
+  if (!s.ready || op < 1 || op > 3 || !(s.operations & (1u << (op - 1))) ||
+      !input || !output || bytes > s.capacity)
     throw std::invalid_argument("invalid local collective submission");
 #ifdef UCCL_LITE_LOCAL_STREAM_ID
   unsigned long long streamId;

@@ -9,7 +9,8 @@
 
 namespace uccl_lite {
 struct DirectModelCalibration;
-}
+struct Topology;
+}  // namespace uccl_lite
 namespace uccl_lite::runtime {
 struct RankBufferLayout {
   bool inPlace = false;
@@ -107,6 +108,8 @@ struct BackendRegistration {
 };
 std::vector<BackendRegistration> const& availableBackends();
 BackendRegistration peerPacketBackend();
+// Reuse a caller-validated immutable communicator discovery snapshot.
+BackendRegistration peerPacketBackend(Topology);
 BackendRegistration peerStagedBackend();
 BackendRegistration peerStagedBackend(ScalarType dtype);
 BackendRegistration peerTreeBackend(ScalarType dtype, std::vector<int> parents);

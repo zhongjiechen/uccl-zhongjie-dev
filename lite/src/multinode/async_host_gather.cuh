@@ -1,5 +1,6 @@
 #pragma once
 #include "host_packet_transport.h"
+#include "uccl_lite/cuda_device_info.hpp"
 #ifdef FLASHINFER_ENABLE_PROFILER
 #include <flashinfer/profiler.cuh>
 #endif
@@ -600,9 +601,8 @@ class AsyncHostGather {
     for (int g = 0; g < 2; ++g) view_.control[g] = packets_.mapped(g);
 #ifdef UCCL_LITE_HOST_COOPERATIVE_SM
     int device, blocks;
-    cudaDeviceProp property{};
     check(cudaGetDevice(&device));
-    check(cudaGetDeviceProperties(&property, device));
+    auto property = device_info::launchProperties(device);
     if (!property.cooperativeLaunch)
       throw std::runtime_error("cooperative host gather unsupported");
     check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
@@ -620,9 +620,8 @@ class AsyncHostGather {
 #endif
 #ifdef UCCL_LITE_HOST_PERSISTENT_SM
     int pipelineDevice, resident;
-    cudaDeviceProp pipelineProperty{};
     check(cudaGetDevice(&pipelineDevice));
-    check(cudaGetDeviceProperties(&pipelineProperty, pipelineDevice));
+    auto pipelineProperty = device_info::launchProperties(pipelineDevice);
     if (!pipelineProperty.cooperativeLaunch)
       throw std::runtime_error(
           "persistent host gather requires cooperative launch");

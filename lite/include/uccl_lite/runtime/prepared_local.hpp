@@ -1,6 +1,7 @@
 #pragma once
 #include "uccl_lite/local_plan.hpp"
 #include "uccl_lite/runtime/collective_backend.hpp"
+#include "uccl_lite/runtime/preparation_policy.hpp"
 #include "uccl_lite/runtime/shard_selection.hpp"
 #include <array>
 
@@ -63,6 +64,8 @@ class PreparedLocalRuntime {
                        LocalPreparationOptions options = {});
   PreparedLocalRuntime(BackendContext, LocalPreparationOptions,
                        ShardPreparationOptions);
+  PreparedLocalRuntime(BackendContext, LocalPreparationOptions,
+                       ShardPreparationOptions, PreparationPolicy);
   ~PreparedLocalRuntime();
   PreparedLocalRuntime(PreparedLocalRuntime const&) = delete;
   PreparedLocalRuntime& operator=(PreparedLocalRuntime const&) = delete;

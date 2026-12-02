@@ -2,6 +2,9 @@
 #include "uccl_lite/collectives.h"
 
 namespace uccl_lite {
+namespace bootstrap {
+class HostControl;
+}
 // Experimental FP32 peer-packet executor. Its registry entry describes the
 // currently qualified layout; it does not claim arbitrary-rank support.
 class PeerPacketCollectives {
@@ -18,6 +21,10 @@ class PeerPacketCollectives {
   PeerPacketCollectives& operator=(PeerPacketCollectives const&) = delete;
   // Collective initialization with idle streams, outside capture and timing.
   void prepare();
+  // Share the adapter's framed control channel. The permutation maps
+  // execution rank to the control channel's logical rank.
+  void prepare(std::shared_ptr<bootstrap::HostControl>,
+               std::array<int, 4> executionOrder, unsigned operations = 7);
   // Serialized host calls; one prepared large communicator per process.
   // Caller ensures ordering against other backends.
   // Output and input reuse are safe after completion on the supplied stream.

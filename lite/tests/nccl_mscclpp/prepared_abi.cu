@@ -103,6 +103,7 @@ int main(int argc, char** argv) {
         MPI_Bcast(&id, sizeof(id), MPI_BYTE, 0, MPI_COMM_WORLD);
         ucclLiteOptions options;
         nccl(ucclLiteOptionsInit(&options));
+        options.flags |= UCCL_LITE_CALIBRATE;
         options.nativeLibrary = argv[1];
         options.configurationIdentity =
             "prepared-ABI-check;test-fixture-if-native-shim";

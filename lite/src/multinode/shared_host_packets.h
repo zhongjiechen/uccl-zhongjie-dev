@@ -83,6 +83,11 @@ class SharedHostPacketsStorage {
   SharedHostPacketsStorage(mscclpp::Communicator& comm, int rank,
                            size_t capacity, int expectedDevice,
                            std::array<int, 2> numaNodes)
+      : SharedHostPacketsStorage(*comm.bootstrap(), rank, capacity,
+                                 expectedDevice, numaNodes) {}
+  template <class Control>
+  SharedHostPacketsStorage(Control& control, int rank, size_t capacity,
+                           int expectedDevice, std::array<int, 2> numaNodes)
       : rank_(rank), group_((rank % 4) / 2), capacity_(capacity) {
     if (rank < 0 || rank >= 8 || !capacity || capacity > (1UL << 20) ||
         capacity % 16 || numaNodes[0] < 0 || numaNodes[1] < 0 ||
@@ -124,7 +129,7 @@ class SharedHostPacketsStorage {
       std::memcpy(ids[rank].name, own.name, sizeof(own.name));
       ids[rank].bytes = bytes_;
     }
-    comm.bootstrap()->allGather(ids.data(), sizeof(Identity));
+    control.allGather(ids.data(), sizeof(Identity));
     for (int group = 0; group < 2; ++group) {
       auto& r = regions_[group];
       auto const& id = ids[rank / 4 * 4 + group * 2];
@@ -143,7 +148,7 @@ class SharedHostPacketsStorage {
                                      r.host, 0));
     }
     // All processes now hold mappings; names need not survive a later crash.
-    comm.bootstrap()->barrier();
+    control.barrier();
     if (regions_[group_].owner) {
       systemCheck(shm_unlink(regions_[group_].name) == 0,
                   "unlink host packets");

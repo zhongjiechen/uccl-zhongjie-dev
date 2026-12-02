@@ -1,8 +1,10 @@
 #include "network_preflight.hpp"
 #include "network_probe.hpp"
 #include "qualification.cuh"
+#include "uccl_lite/bootstrap/string_exchange.hpp"
 #include "uccl_lite/collectives/direct_exchange.hpp"
 #include "uccl_lite/collectives/planned_distributed.hpp"
+#include "uccl_lite/cuda_device_info.hpp"
 #include "uccl_lite/local_plan.hpp"
 #include "uccl_lite/network_cache.hpp"
 #include "uccl_lite/network_calibration.hpp"
@@ -42,6 +44,7 @@ class PreparedNetworkRuntime::Impl {
   BackendContext context;
   NetworkPreparationOptions options;
   ShardPreparationOptions shardOptions;
+  PreparationPolicy preparationPolicy;
   std::map<size_t, DistributedShardSelection> shardResults;
   std::map<size_t, std::unique_ptr<CollectiveBackend>> shardExecutors;
   std::shared_ptr<mscclpp::TcpBootstrap> control;
@@ -50,6 +53,7 @@ class PreparedNetworkRuntime::Impl {
   std::shared_ptr<DirectModelCalibration const> directModel;
   bool directCapability = false;
   std::shared_ptr<NetworkProfile const> calibration;
+  std::vector<int> onlineHierarchyOrder, onlineHierarchyRails;
   NetworkPlanCache cache;
   bool cacheLoaded = false;
   size_t qualifiedPoolMembers = 0;
@@ -68,12 +72,19 @@ class PreparedNetworkRuntime::Impl {
   uint64_t sequence = 0;
   std::vector<int> hostCounts;
   std::string identity, baselineIdentity, artifact;
+  Topology discoverySnapshot;
+  std::string processIdentity;
+  std::string transportSnapshot;
+  bool discovered = false;
   bool valid = false, recorded = false, capability = false;
   cudaEvent_t done = nullptr;
   cudaStream_t last = nullptr;
   Impl(BackendContext c, NetworkPreparationOptions o,
-       ShardPreparationOptions shards)
-      : context(std::move(c)), options(std::move(o)), shardOptions(shards) {
+       ShardPreparationOptions shards, PreparationPolicy policy)
+      : context(std::move(c)),
+        options(std::move(o)),
+        shardOptions(shards),
+        preparationPolicy(std::move(policy)) {
     auto& storage = shardOptions.localStoragePolicies;
     for (auto value : storage)
       if (value != ShardLocalStorage::Device &&
@@ -264,7 +275,7 @@ class PreparedNetworkRuntime::Impl {
           execution.insert(*item);
       }
       std::ostringstream configuration;
-      configuration << networkTransportIdentity();
+      configuration << transportIdentity();
       for (auto const& entry : execution)
         configuration << ';' << entry.size() << ':' << entry;
       part.transport = hash(configuration.str());
@@ -280,6 +291,13 @@ class PreparedNetworkRuntime::Impl {
         << ";capacity=" << context.capacity;
     for (auto p : parts) key << ';' << p.transport;
     return key.str();
+  }
+  std::string transportIdentity() {
+    if (preparationPolicy.mode == PreparationMode::Calibrate)
+      return networkTransportIdentity();
+    if (transportSnapshot.empty())
+      transportSnapshot = networkTransportIdentity();
+    return transportSnapshot;
   }
   void validateCacheContext() {
     if (!cache.identity.empty() && cacheFingerprint() != cache.identity)
@@ -481,7 +499,9 @@ class PreparedNetworkRuntime::Impl {
     for (auto storage : shardOptions.localStoragePolicies)
       routePolicy += ":s" + std::to_string(int(storage));
     for (bool peer : shardOptions.peerMask) routePolicy += peer ? "1" : "0";
-    wire.options = hash(std::to_string(shardOptions.enabled) + ";" +
+    wire.options = hash(std::to_string(int(preparationPolicy.mode)) + ";" +
+                        preparationPolicy.evidenceDirectory + ";" +
+                        std::to_string(shardOptions.enabled) + ";" +
                         std::to_string(int(shardOptions.reductionOrder)) + ";" +
                         std::to_string(shardOptions.maxCandidates) + ";" +
                         std::to_string(shardOptions.maxChannels) + ";" +
@@ -525,43 +545,58 @@ class PreparedNetworkRuntime::Impl {
       check(cudaDeviceSynchronize());
       if (gethostname(wire.host, sizeof(wire.host) - 1))
         throw std::runtime_error("host identity unavailable");
-      cudaDeviceProp property{};
-      check(cudaGetDeviceProperties(&property, device));
-      std::memcpy(wire.gpu, property.uuid.bytes, 16);
+      auto uuid = device_info::uuid(device);
+      std::memcpy(wire.gpu, uuid.bytes, 16);
       auto devices = context.localDevices.empty() ? std::vector<int>{device}
                                                   : context.localDevices;
       if (std::find(devices.begin(), devices.end(), device) == devices.end() ||
           std::set<int>(devices.begin(), devices.end()).size() !=
               devices.size())
         throw std::invalid_argument("invalid participating local inventory");
-      auto topology = inspectTopology(devices);
+      bool online = preparationPolicy.mode == PreparationMode::Online;
+      bool nativeOnly = online && (options.fallbackOnly ||
+                                   preparationPolicy.evidenceDirectory.empty());
+      auto process = preparationProcessIdentity();
+      if (online && discovered && process != processIdentity)
+        throw std::invalid_argument(
+            "online preparation process placement/configuration changed");
+      if (!online || !discovered) {
+        discoverySnapshot = nativeOnly ? Topology{} : inspectTopology(devices);
+        processIdentity = process;
+        discovered = true;
+      }
+      auto const& topology = discoverySnapshot;
       if (calibration) {
         auto found = std::find_if(
             calibration->hosts.begin(), calibration->hosts.end(),
             [&](auto const& h) { return h.hostname == wire.host; });
         if (found == calibration->hosts.end() ||
             found->topologyIdentity != topology.hardwareIdentity ||
-            found->transportIdentity != networkTransportIdentity())
+            found->transportIdentity != transportIdentity())
           throw std::invalid_argument(
               "automatic network calibration identity changed");
       }
       std::set<std::string> environment;
       for (char** item = environ; *item; ++item)
         if (!std::strncmp(*item, "MSCCLPP_", 8)) environment.insert(*item);
-      std::string local = topology.hardwareIdentity;
+      std::string local = topology.hardwareIdentity + ";" + process + ";" +
+                          preparationSoftwareIdentity();
       for (auto const& entry : environment) local += ';' + entry;
-      if (options.allowNetwork && options.allowDirect &&
-          !options.fallbackOnly && context.ranks >= 2 &&
+      if (!nativeOnly && options.allowNetwork && !options.fallbackOnly &&
+          context.ranks >= 2 &&
           (options.dtype == ScalarType::Float32 ||
            options.dtype == ScalarType::BFloat16)) {
-        wire.directCandidate =
-            DirectExchangeCollectives::supportsCurrentDevice(options.dtype);
-        if (wire.directCandidate) local += ';' + networkTransportIdentity();
+        // Do not load an unselected candidate's CUDA image during online
+        // discovery. Its capability is checked after reading its record.
+        if (!online && options.allowDirect)
+          wire.directCandidate =
+              DirectExchangeCollectives::supportsCurrentDevice(options.dtype);
+        local += ';' + transportIdentity();
       }
       wire.localIdentity = hash(local);
       // Resource configuration is immutable for a selector that can use it.
       // Global native-only/dtype-ineligible instances do not read this file.
-      if (options.allowNetwork && options.allowHierarchy &&
+      if (!nativeOnly && options.allowNetwork && options.allowHierarchy &&
           !options.fallbackOnly && options.dtype == ScalarType::Float32 &&
           context.ranks == 8) {
         if (auto file = std::getenv("UCCL_LITE_NETWORK_PROFILE")) {
@@ -578,7 +613,8 @@ class PreparedNetworkRuntime::Impl {
       wire.artifact = hash(artifact);
       Workload w{Collective::AllReduce, ScalarType::Float32, 128, false, 4};
       wire.candidate =
-          property.cooperativeLaunch && peerPacketEligible(topology, w);
+          device_info::attribute(device, cudaDevAttrCooperativeLaunch) &&
+          peerPacketEligible(topology, w);
     } catch (std::exception const& error) {
       wire.valid = 0;
       std::fprintf(stderr, "distributed preparation rank=%d: %s\n",
@@ -655,10 +691,24 @@ class PreparedNetworkRuntime::Impl {
     if (!id.ready) throw std::runtime_error("network candidate ID unavailable");
     auto c = context;
     c.id = id.value;
-    auto result = kind == NetworkBackend::Hierarchy
-                      ? preparedNetworkBackend(c, calibration)
-                      : registration.create(c);
+    bool restoredHierarchy = kind == NetworkBackend::Hierarchy &&
+                             preparationPolicy.mode == PreparationMode::Online;
+    if (restoredHierarchy) c.rail = onlineHierarchyRails.at(context.rank);
+    auto result =
+        kind == NetworkBackend::Hierarchy
+            ? preparedNetworkBackend(
+                  c, restoredHierarchy ? nullptr : calibration, control)
+            : registration.create(c);
     result->prepare();
+    if (restoredHierarchy) {
+      std::ostringstream expected;
+      expected << "network-hierarchy-v1;rail=" << c.rail << ";order=";
+      for (int rank : onlineHierarchyOrder) expected << rank << ',';
+      auto matches =
+          gather(int(result->configurationIdentity() == expected.str()));
+      if (std::find(matches.begin(), matches.end(), 0) != matches.end())
+        throw std::runtime_error("restored hierarchy placement/rail mismatch");
+    }
     if (kind == NetworkBackend::DirectExchange) {
       auto text = result->configurationIdentity();
       auto lengths = gather(text.size());
@@ -919,6 +969,226 @@ class PreparedNetworkRuntime::Impl {
     }
     shardResults[plans.size()] = std::move(result);
   }
+  std::string evidenceIdentity(CollectiveRequest const& request, bool graph,
+                               size_t prior) {
+    std::ostringstream out;
+    auto fingerprint = cacheFingerprint();
+    if (fingerprint.empty())
+      throw std::runtime_error("distributed evidence identity unavailable");
+    out << "distributed-preparation-v1;" << fingerprint << ';'
+        << preparationRequestKey(request, options.dtype, context.capacity,
+                                 graph, shardOptions.reductionOrder);
+    for (size_t i = 0; i < prior; ++i)
+      out << ";retained=" << int(plans[i].backend) << ':'
+          << preparationRequestKey(plans[i].request, options.dtype,
+                                   context.capacity, graphPlans[i],
+                                   shardOptions.reductionOrder);
+    for (auto const& g : graphs) out << ";graph=" << g.plan << ':' << g.active;
+    return out.str();
+  }
+  NetworkSelection evidenceSelection(CollectiveRequest const& request,
+                                     bool graph) {
+    NetworkSelection selected;
+    selected.request = request;
+    selected.topologyIdentity = identity;
+    selected.executorIdentity = artifact;
+    selected.baselineIdentity = baselineIdentity;
+    selected.reason =
+        "online prepare: no matching validated evidence; caller retained";
+    // A standalone record does not establish a simultaneous executor/graph
+    // pool. Keep its explicit offline qualification requirement.
+    bool additionalPool = std::any_of(
+        plans.begin(), plans.end(),
+        [](auto const& p) { return p.backend != NetworkBackend::Caller; });
+    if (options.fallbackOnly || request.fallbackOnly || !options.allowNetwork ||
+        graph || additionalPool || !graphs.empty() ||
+        preparationPolicy.evidenceDirectory.empty()) {
+      selected.cacheStatus = graph || additionalPool || !graphs.empty()
+                                 ? "no offline evidence for this retained pool"
+                                 : "disabled or no evidence directory";
+      return selected;
+    }
+    auto expected = evidenceIdentity(request, graph, plans.size());
+    std::string encoded;
+    if (!context.rank) {
+      try {
+        auto saved = loadPreparationRecord(preparationPolicy.evidenceDirectory,
+                                           expected);
+        if (saved) encoded = encodePreparationRecord(*saved);
+      } catch (std::exception const&) {
+        encoded.clear();
+      }
+    }
+    auto texts =
+        bootstrap::gatherStrings(*control, encoded.empty() ? "-" : encoded);
+    if (texts[0] == "-") {
+      selected.cacheStatus = "missing, stale or invalid evidence";
+      return selected;
+    }
+    PreparationRecord saved;
+    int ready = 1;
+    try {
+      saved = decodePreparationRecord(texts[0]);
+      if (saved.identity != expected ||
+          saved.backend > int(NetworkBackend::Shards) ||
+          saved.accelerated != (saved.backend != int(NetworkBackend::Caller)) ||
+          saved.sharded != (saved.backend == int(NetworkBackend::Shards)))
+        throw std::invalid_argument("distributed preparation record mismatch");
+      if (saved.accelerated && options.dtype != ScalarType::Float32 &&
+          options.dtype != ScalarType::BFloat16)
+        throw std::invalid_argument("unsupported cached distributed dtype");
+      if (saved.backend == int(NetworkBackend::DirectExchange) &&
+          (saved.configurations.size() != size_t(context.ranks) ||
+           std::any_of(saved.configurations.begin(), saved.configurations.end(),
+                       [](auto const& id) { return id.empty(); })))
+        throw std::invalid_argument("missing direct execution identity");
+      if (saved.backend == int(NetworkBackend::Hierarchy) &&
+          (!capability || hostCounts != std::vector<int>({4, 4}) ||
+           options.dtype != ScalarType::Float32 ||
+           saved.networkProfile.empty() || shardWorkload(request).bytes % 128 ||
+           saved.order.size() != 8 || saved.rails.size() != 8 ||
+           std::any_of(saved.rails.begin(), saved.rails.end(),
+                       [](int rail) { return rail < 0 || rail >= 8; })))
+        throw std::invalid_argument("unsupported cached hierarchy context");
+      if (saved.accelerated &&
+          (saved.backend == int(NetworkBackend::Hierarchy)
+               ? !options.allowHierarchy
+           : saved.backend == int(NetworkBackend::DirectExchange)
+               ? !options.allowDirect
+               : !shardOptions.enabled ||
+                     saved.shard.channels > shardOptions.maxChannels ||
+                     saved.shard.reductionOrder !=
+                         shardOptions.reductionOrder ||
+                     saved.shard.peerMask != shardOptions.peerMask ||
+                     (!shardOptions.localStoragePolicies.empty() &&
+                      std::find(shardOptions.localStoragePolicies.begin(),
+                                shardOptions.localStoragePolicies.end(),
+                                saved.shard.localStorage) ==
+                          shardOptions.localStoragePolicies.end())))
+        throw std::invalid_argument("distributed preparation policy mismatch");
+      if (saved.backend == int(NetworkBackend::Hierarchy)) {
+        auto order = saved.order;
+        std::sort(order.begin(), order.end());
+        for (int r = 0; r < 8; ++r)
+          if (order[r] != r)
+            throw std::invalid_argument("invalid cached hierarchy permutation");
+      }
+    } catch (...) {
+      ready = 0;
+    }
+    auto votes = gather(ready);
+    if (std::find(votes.begin(), votes.end(), 0) != votes.end()) {
+      selected.cacheStatus = "incompatible evidence";
+      return selected;
+    }
+    if (saved.backend == int(NetworkBackend::DirectExchange)) {
+      int supported = 0;
+      try {
+        supported =
+            DirectExchangeCollectives::supportsCurrentDevice(options.dtype);
+      } catch (std::exception const&) {
+      }
+      auto support = gather(supported);
+      if (std::find(support.begin(), support.end(), 0) != support.end()) {
+        selected.cacheStatus = "cached direct capability unavailable";
+        return selected;
+      }
+      directCapability = true;
+    }
+    selected.backend = NetworkBackend(saved.backend);
+    selected.reason =
+        "online prepare: exact validated evidence reused; no calibration";
+    selected.cacheStatus = "exact offline validation evidence";
+    selected.fromCache = true;
+    if (selected.backend == NetworkBackend::Hierarchy) {
+      selected.candidateEligible = selected.candidateCorrect = true;
+      selected.candidateSamples = saved.samples;
+      selected.baselineSamples = saved.baselineSamples;
+      selected.executionRankOrder = saved.order;
+      selected.rails = saved.rails;
+      onlineHierarchyOrder = saved.order;
+      onlineHierarchyRails = saved.rails;
+    } else if (selected.backend == NetworkBackend::DirectExchange) {
+      selected.direct.eligible = selected.direct.correct =
+          selected.direct.fromCache = true;
+      selected.direct.samples = saved.samples;
+      selected.direct.baselineSamples = saved.baselineSamples;
+      selected.direct.configurationIdentities = saved.configurations;
+      selected.direct.cacheStatus = selected.cacheStatus;
+      directIdentities = saved.configurations;
+    } else if (selected.backend == NetworkBackend::Shards) {
+      PlannedDistributedCollectives inspector(
+          {}, context.rank, context.ranks, context.device,
+          shardWorkload(request), saved.shard);
+      inspector.inspect(control);
+      auto plan = std::make_shared<ShardPlanCandidate>(inspector.plan());
+      auto matches = gather(int(plan->plan.id == saved.planIdentity));
+      if (std::find(matches.begin(), matches.end(), 0) != matches.end())
+        throw std::runtime_error("cached distributed plan identity changed");
+      ShardTrialEvidence trial;
+      trial.options = saved.shard;
+      trial.identity = saved.planIdentity;
+      trial.correct = trial.qualified = trial.model.eligible = true;
+      trial.samples = saved.samples;
+      trial.baselineSamples = saved.baselineSamples;
+      trial.model.reason = "exact offline validation evidence";
+      DistributedShardSelection shards;
+      shards.selectedOptions = saved.shard;
+      shards.selected = std::move(plan);
+      shards.fabricIdentity = inspector.fabric().topology.identity;
+      shards.trials.push_back(std::move(trial));
+      shardResults[plans.size()] = std::move(shards);
+    }
+    return selected;
+  }
+  void persistEvidence(size_t index) {
+    if (preparationPolicy.evidenceDirectory.empty() || graphPlans[index] ||
+        !graphs.empty())
+      return;
+    size_t accelerated = std::count_if(
+        plans.begin(), plans.end(),
+        [](auto const& p) { return p.backend != NetworkBackend::Caller; });
+    if (accelerated > 1) return;
+    auto expected = evidenceIdentity(plans[index].request, false, index);
+    int ready = 1;
+    if (!context.rank) {
+      try {
+        auto const& selected = plans[index];
+        PreparationRecord record;
+        record.identity = expected;
+        record.backend = int(selected.backend);
+        record.accelerated = selected.backend != NetworkBackend::Caller;
+        if (selected.backend == NetworkBackend::Hierarchy) {
+          record.samples = selected.candidateSamples;
+          record.baselineSamples = selected.baselineSamples;
+          record.order = selected.executionRankOrder;
+          record.rails = selected.rails;
+          if (selected.calibration)
+            record.networkProfile = encodeNetworkProfile(*selected.calibration);
+        } else if (selected.backend == NetworkBackend::DirectExchange) {
+          record.samples = selected.direct.samples;
+          record.baselineSamples = selected.direct.baselineSamples;
+          record.configurations = selected.direct.configurationIdentities;
+        } else if (selected.backend == NetworkBackend::Shards) {
+          auto const& shards = shardResults.at(index);
+          record.sharded = true;
+          record.shard = shards.selectedOptions;
+          record.planIdentity = shards.selected->plan.id;
+          for (auto const& trial : shards.trials)
+            if (trial.identity == record.planIdentity && trial.qualified) {
+              record.samples = trial.samples;
+              record.baselineSamples = trial.baselineSamples;
+            }
+        }
+        savePreparationRecord(preparationPolicy.evidenceDirectory, record);
+      } catch (std::exception const& error) {
+        std::fprintf(stderr, "distributed evidence save: %s\n", error.what());
+        ready = 0;
+      }
+    }
+    for (auto vote : gather(ready))
+      if (!vote) throw std::runtime_error("distributed evidence save failed");
+  }
   bool block(CollectiveBackend& backend, qualification::Probe& probe,
              CollectiveRequest const& request, int& seed,
              std::vector<double>& samples, bool graph = false) {
@@ -1041,6 +1311,20 @@ class PreparedNetworkRuntime::Impl {
     size_t shardCount = std::count_if(
         plans.begin(), plans.end(),
         [](auto const& p) { return p.backend == NetworkBackend::Shards; });
+    if (preparationPolicy.mode == PreparationMode::Online &&
+        (members > 1 || (members && activeGraphs > 1)) && pending) {
+      // Changing a pool cannot trigger hidden calibration in online mode.
+      // Retire its acceleration until that exact pool has offline evidence.
+      resetAlternatives();
+      for (auto& p : plans) {
+        p.backend = NetworkBackend::Caller;
+        p.reason =
+            "online prepare: retained pool lacks offline evidence; caller "
+            "retained";
+      }
+      required = {false, false};
+      members = shardCount = 0;
+    }
     if ((members > 1 || (members && activeGraphs > 1)) && pending) {
       // Validate the actual simultaneous resource pool. Native blocks remain
       // free of BOTH candidate executors, including resources for older plans.
@@ -1119,7 +1403,14 @@ PreparedNetworkRuntime::PreparedNetworkRuntime(BackendContext c,
 PreparedNetworkRuntime::PreparedNetworkRuntime(BackendContext c,
                                                NetworkPreparationOptions o,
                                                ShardPreparationOptions shards)
-    : impl_(std::make_unique<Impl>(std::move(c), std::move(o), shards)) {}
+    : PreparedNetworkRuntime(std::move(c), std::move(o), shards,
+                             {PreparationMode::Calibrate, {}}) {}
+PreparedNetworkRuntime::PreparedNetworkRuntime(BackendContext c,
+                                               NetworkPreparationOptions o,
+                                               ShardPreparationOptions shards,
+                                               PreparationPolicy policy)
+    : impl_(std::make_unique<Impl>(std::move(c), std::move(o), shards,
+                                   std::move(policy))) {}
 PreparedNetworkRuntime::~PreparedNetworkRuntime() = default;
 size_t PreparedNetworkRuntime::prepare(CollectiveRequest const& request) {
   return preparePlan(request, false);
@@ -1145,6 +1436,11 @@ size_t PreparedNetworkRuntime::preparePlan(CollectiveRequest const& request,
     if (v.size != cache.size || v.index != cached)
       throw std::logic_error("distributed plan cache consensus failed");
   if (cached < s.plans.size()) return graph ? cached : s.finish(cached);
+  if (s.preparationPolicy.mode == PreparationMode::Online) {
+    auto selected = s.evidenceSelection(request, graph);
+    auto index = s.append(std::move(selected), graph);
+    return graph ? index : s.finish(index);
+  }
   s.resetAlternatives();
   NetworkSelection selected;
   selected.request = request;
@@ -1434,7 +1730,9 @@ size_t PreparedNetworkRuntime::preparePlan(CollectiveRequest const& request,
   // work.
   s.consensus(request);
   s.prepareBaseline();
-  return s.finish(s.append(std::move(selected), false));
+  auto index = s.finish(s.append(std::move(selected), false));
+  s.persistEvidence(index);
+  return index;
 }
 size_t PreparedNetworkRuntime::prepareGraph(CollectiveRequest const& request,
                                             void const* input, void* output) {

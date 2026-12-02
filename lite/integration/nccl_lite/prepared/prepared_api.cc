@@ -235,7 +235,7 @@ ncclResult_t ucclLiteOptionsInit(ucclLiteOptions* options) {
 ncclResult_t ucclLiteGetUniqueId(ucclLiteUniqueId* id) {
   return invoke([&] {
     require(id, "null session ID output");
-    auto generated = PreparedRuntime::createUniqueId();
+    auto generated = PreparedRuntime::createControlId();
     static_assert(sizeof(*id) == sizeof(generated));
     std::memcpy(id, generated.data(), sizeof(*id));
   });
@@ -248,8 +248,9 @@ ncclResult_t ucclLiteAttach(ncclComm_t comm, ucclLiteUniqueId const* id,
     require(session && id && o, "null attach argument");
     require(o->structSize == sizeof(*o) && o->version == 1,
             "unsupported preparation options ABI");
-    require(!(o->flags & ~255u) && o->nativeLibrary && o->configurationIdentity,
-            "invalid flags or missing native configuration");
+    require(
+        !(o->flags & ~1023u) && o->nativeLibrary && o->configurationIdentity,
+        "invalid flags or missing native configuration");
     require(sessions.empty(),
             "only one attached session per process supported");
     require(nextSession != UINT64_MAX, "session handle space exhausted");
@@ -286,9 +287,20 @@ ncclResult_t ucclLiteAttach(ncclComm_t comm, ucclLiteUniqueId const* id,
           options.allowPeerPacket = false;
     if (o->hardwareProfile) options.hardwareProfile = o->hardwareProfile;
     ShardPreparationOptions shards;
+    if (o->flags & UCCL_LITE_PEER_PACKET_ONLY) {
+      require(!(o->flags & UCCL_LITE_PEER_SHARDS_ONLY),
+              "conflicting peer family restrictions");
+      options.allowPeerDirect = options.allowPeerTree = options.allowHost =
+          options.allowNetwork = false;
+      shards.enabled = false;
+    }
     if (o->flags & UCCL_LITE_ALLOW_REASSOCIATE)
       shards.reductionOrder = ReductionOrder::Reassociate;
-    auto prepared = std::make_unique<PreparedRuntime>(context, options, shards);
+    PreparationPolicy policy;
+    if (o->flags & UCCL_LITE_CALIBRATE)
+      policy.mode = PreparationMode::Calibrate;
+    auto prepared =
+        std::make_unique<PreparedRuntime>(context, options, shards, policy);
     sessions.emplace(nextSession, Session{std::move(prepared), o->dtype});
     *session = nextSession++;
   });

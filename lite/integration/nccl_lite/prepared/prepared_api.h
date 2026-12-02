@@ -34,7 +34,13 @@ enum {
   UCCL_LITE_ALLOW_REASSOCIATE = 1u << 6,
   // Restrict GPU peer candidates to executable shards. Native/host/network
   // policies are unchanged; correctness and timing qualification still apply.
-  UCCL_LITE_PEER_SHARDS_ONLY = 1u << 7
+  UCCL_LITE_PEER_SHARDS_ONLY = 1u << 7,
+  // Explicit offline calibration. Default prepare consumes matching evidence
+  // from UCCL_LITE_PLAN_CACHE and retains NCCL on a miss, without trials.
+  UCCL_LITE_CALIBRATE = 1u << 8,
+  // Restrict calibration/admission to the retained peer packet family. Its
+  // ordinary topology, dtype, correctness and timing checks still apply.
+  UCCL_LITE_PEER_PACKET_ONLY = 1u << 9
 };
 typedef struct {
   size_t structSize;

@@ -3,6 +3,7 @@
 #include "async_host_gather.cuh"
 #endif
 #include "uccl_lite/collectives.h"
+#include "uccl_lite/cuda_device_info.hpp"
 #include <mscclpp/utils.hpp>
 #if defined(UCCL_LITE_GRAPH_BINDING_CACHE) ||  \
     defined(UCCL_LITE_SYNC_PRIMARY_CONTEXT) || \
@@ -880,8 +881,7 @@ struct Context {
       largeLayout = {0, capacity, 2 * capacity, 2 * capacity + largeSlot,
                      2 * capacity + 2 * largeSlot};
       smallBase = largeLayout.immutableInput + capacity;
-      cudaDeviceProp property{};
-      checked(cudaGetDeviceProperties(&property, device));
+      auto property = device_info::launchProperties(device);
       int resident = 0;
       auto limit = [&](auto kernel) {
         checked(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&resident, kernel,
@@ -1884,12 +1884,12 @@ NetworkId NetworkCollectives::createUniqueId() {
 bool NetworkCollectives::supportsCurrentDevice() {
   checked(cudaGetLastError());
   int device;
-  cudaDeviceProp property{};
   checked(cudaGetDevice(&device));
-  checked(cudaGetDeviceProperties(&property, device));
-  if (!property.canMapHostMemory) return false;
+  if (!device_info::attribute(device, cudaDevAttrCanMapHostMemory))
+    return false;
 #ifdef UCCL_LITE_HOST_GATHER_EXPERIMENT
-  if (!property.cooperativeLaunch) return false;
+  if (!device_info::attribute(device, cudaDevAttrCooperativeLaunch))
+    return false;
 #endif
   cudaFuncAttributes attributes{};
   auto status = cudaFuncGetAttributes(&attributes, stagedCollective<false, 0>);
@@ -2109,9 +2109,8 @@ void NetworkCollectives::prepare(
   } catch (std::exception const&) {
     local.railValid = 0;
   }
-  cudaDeviceProp property{};
-  checked(cudaGetDeviceProperties(&property, local.device));
-  std::memcpy(local.uuid, property.uuid.bytes, sizeof(local.uuid));
+  auto uuid = device_info::uuid(local.device);
+  std::memcpy(local.uuid, uuid.bytes, sizeof(local.uuid));
   if (gethostname(local.host, sizeof(local.host) - 1))
     throw std::runtime_error("host identity unavailable");
   bootstrap->allGather(metadata.data(), sizeof(Metadata));

@@ -1,5 +1,25 @@
 # Included from lite/Makefile; paths are relative to lite/.
 
+.PHONY: preparation-record-check
+preparation-record-check: $(BUILD)/uccl_lite_preparation_record_check
+$(BUILD)/uccl_lite_preparation_record_check: tests/planner/preparation_record_check.cc $(BUILD)/runtime/preparation_policy.o $(PLANNER_STATIC)
+	$(CXX) -O2 -std=c++17 -Iinclude -I$(CUDA_HOME)/include $^ -ldl -o $@
+
+.PHONY: preparation-cache-check
+preparation-cache-check: $(BUILD)/uccl_lite_preparation_cache_check
+$(BUILD)/uccl_lite_preparation_cache_check: tests/collectives/preparation_cache_check.cu src/runtime/qualification.cuh $(BUILD)/runtime/libuccl_lite_prepared.so $(BUILD)/integration/native_fallback.o
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude -Isrc/runtime -Iintegration/nccl_lite/prepared -I$(NCCL_HOME)/include $(MPI_INC) $< $(BUILD)/integration/native_fallback.o -L$(BUILD)/runtime -luccl_lite_prepared -Xlinker=-rpath=$(abspath $(BUILD)/runtime) $(MPI_LIB) -L$(NCCL_HOME)/lib -lnccl -Xlinker=-rpath=$(NCCL_HOME)/lib -ldl -o $@
+
+.PHONY: peer-packet-scope-check
+peer-packet-scope-check: $(BUILD)/uccl_lite_peer_packet_scope_check
+$(BUILD)/uccl_lite_peer_packet_scope_check: tests/collectives/peer_packet_scope_check.cu src/runtime/qualification.cuh $(BUILD)/runtime/libuccl_lite_prepared_local.a
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude -Isrc/runtime $(MPI_INC) $< $(BUILD)/runtime/libuccl_lite_prepared_local.a $(MPI_LIB) $(IB_LIB) -lcuda -Xcompiler=-pthread -ldl -o $@
+
+.PHONY: network-scratch-check
+network-scratch-check: $(BUILD)/uccl_lite_network_scratch_check
+$(BUILD)/uccl_lite_network_scratch_check: tests/collectives/network_scratch_check.cu src/runtime/qualification.cuh $(BUILD)/runtime/libuccl_lite_prepared.so
+	$(NVCC) $(NVCC_FLAGS) -std=c++17 -Iinclude -Isrc/runtime $(MPI_INC) $< -L$(BUILD)/runtime -luccl_lite_prepared -Xlinker=-rpath=$(abspath $(BUILD)/runtime) $(MPI_LIB) -o $@
+
 peer-ring-check: $(BUILD)/uccl_lite_peer_ring_check
 
 $(BUILD)/uccl_lite_peer_ring_check: tests/collectives/peer_ring_check.cu benchmarks/collectives/peer_ag_rs.cu | $(BUILD)

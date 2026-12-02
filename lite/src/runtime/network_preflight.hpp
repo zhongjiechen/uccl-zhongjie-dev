@@ -3,6 +3,10 @@
 #include "uccl_lite/runtime/collective_backend.hpp"
 #include <array>
 
+namespace mscclpp {
+class TcpBootstrap;
+}
+
 namespace uccl_lite::runtime {
 struct NetworkPreflight {
   std::array<int, 8> rankOrder{};
@@ -18,4 +22,8 @@ NetworkPreflight preflightNetwork(
 std::unique_ptr<CollectiveBackend> preparedNetworkBackend(
     BackendContext const& context,
     std::shared_ptr<NetworkProfile const> calibration);
+std::unique_ptr<CollectiveBackend> preparedNetworkBackend(
+    BackendContext const& context,
+    std::shared_ptr<NetworkProfile const> calibration,
+    std::shared_ptr<mscclpp::TcpBootstrap> control);
 }  // namespace uccl_lite::runtime

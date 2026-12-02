@@ -194,7 +194,8 @@ int main(int argc, char** argv) {
             std::make_shared<ScheduledBaseline>(options.fallback.backend);
         options.fallback.backend = baseline;
         options.fallback.identity += ";test-only-first90-delay20ms";
-        PreparedRuntime runtime(context, options);
+        PreparedRuntime runtime(context, options, {},
+                                {PreparationMode::Calibrate, {}});
         CollectiveRequest request{NetworkOperation::AllReduce, 257, {}};
         for (int r = 0; r < ranks; ++r)
           request.layouts.push_back({bool(r & 1), 4});

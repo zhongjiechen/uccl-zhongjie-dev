@@ -1,4 +1,5 @@
 #include "discovery.h"
+#include "uccl_lite/cuda_device_info.hpp"
 #include "uccl_lite/topology.hpp"
 #include <algorithm>
 #include <cctype>
@@ -71,7 +72,9 @@ Topology inspectTopology(std::vector<int> const& devices) {
   identity << ";avx2=" << bool(__builtin_cpu_supports("avx2"))
            << ";avx512f=" << bool(__builtin_cpu_supports("avx512f"))
            << ";avx512bw=" << bool(__builtin_cpu_supports("avx512bw"));
-  std::istringstream cpuInfo(read("/proc/cpuinfo"));
+  // Only the first model line belongs to this identity. Reading all CPUs
+  // needlessly queries their dynamic frequency fields on every discovery.
+  std::ifstream cpuInfo("/proc/cpuinfo");
   std::string line;
   while (std::getline(cpuInfo, line))
     if (line.rfind("model name", 0) == 0) {
@@ -79,8 +82,7 @@ Topology inspectTopology(std::vector<int> const& devices) {
       break;
     }
   for (int device : devices) {
-    cudaDeviceProp property{};
-    check(cudaGetDeviceProperties(&property, device));
+    auto property = device_info::properties(device);
     int node = gpuNumaNode(device);
     t.numaNodes.push_back(node);
     t.gpuNames.emplace_back(property.name);

@@ -5,6 +5,11 @@ TOPOLOGY_STATIC := $(BUILD)/topology/libuccl_lite_topology.a
 topology: $(TOPOLOGY_STATIC) $(BUILD)/uccl_lite_topology
 topology-check: $(BUILD)/uccl_lite_topology_check
 
+.PHONY: device-info-check
+device-info-check: $(BUILD)/uccl_lite_device_info_check
+$(BUILD)/uccl_lite_device_info_check: tests/topology/device_info_check.cc include/uccl_lite/cuda_device_info.hpp
+	$(CXX) -O2 -std=c++17 -Iinclude -I$(CUDA_HOME)/include $< -L$(CUDA_HOME)/lib64 -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64 -o $@
+
 $(BUILD)/topology/%.o: src/topology/%.cc
 	mkdir -p $(@D)
 	$(CXX) -O2 -std=c++17 -fPIC -MMD -MP -Iinclude -I$(CUDA_HOME)/include -c $< -o $@

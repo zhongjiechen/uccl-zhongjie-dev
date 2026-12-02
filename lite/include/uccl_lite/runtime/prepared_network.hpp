@@ -2,6 +2,7 @@
 #include "uccl_lite/network_calibration.hpp"
 #include "uccl_lite/planner.hpp"
 #include "uccl_lite/runtime/collective_backend.hpp"
+#include "uccl_lite/runtime/preparation_policy.hpp"
 #include "uccl_lite/runtime/shard_selection.hpp"
 
 namespace uccl_lite::runtime {
@@ -69,6 +70,8 @@ class PreparedNetworkRuntime {
                          NetworkPreparationOptions options);
   PreparedNetworkRuntime(BackendContext, NetworkPreparationOptions,
                          ShardPreparationOptions);
+  PreparedNetworkRuntime(BackendContext, NetworkPreparationOptions,
+                         ShardPreparationOptions, PreparationPolicy);
   ~PreparedNetworkRuntime();
   PreparedNetworkRuntime(PreparedNetworkRuntime const&) = delete;
   PreparedNetworkRuntime& operator=(PreparedNetworkRuntime const&) = delete;

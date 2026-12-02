@@ -151,6 +151,7 @@ struct State {
   ncclDataType_t dtype;
   ScalarType scalar;
   std::shared_ptr<mscclpp::TcpBootstrap> control;
+  std::unique_ptr<bootstrap::HostControl> hostControl;
   CallerFallback baseline;
   std::vector<Entry> entries;
   std::map<std::string, std::unique_ptr<CollectiveBackend>> executors;
@@ -171,11 +172,34 @@ struct State {
   std::array<Vote, 32> votes{};
   State(ncclComm_t c, RuntimeContext ctx, ncclDataType_t d, ScalarType s)
       : comm(c), context(ctx), dtype(d), scalar(s) {}
+  void initialize(NetworkId const& id) {
+    constexpr char magic[16] = "UCCL-control-v1";
+    if (!std::memcmp(id.data(), magic, sizeof(magic))) {
+      char address[INET_ADDRSTRLEN];
+      if (!inet_ntop(AF_INET, id.data() + sizeof(magic), address,
+                     sizeof(address)))
+        throw std::invalid_argument("invalid ABI control address");
+      hostControl = std::make_unique<bootstrap::HostControl>(
+          address, id.data(), id.size(), context.rank, context.ranks, 120000);
+    } else {
+      control =
+          std::make_shared<mscclpp::TcpBootstrap>(context.rank, context.ranks);
+      control->initialize(id, 120);
+    }
+  }
+  void exchange(void* data, size_t bytes) {
+    if (hostControl)
+      hostControl->allGather(static_cast<char*>(data) + context.rank * bytes,
+                             data, bytes);
+    else
+      control->allGather(data, int(bytes));
+  }
+  void barrier() { (void)gather(1); }
   template <class T>
   std::vector<T> gather(T const& local) {
     std::vector<T> values(context.ranks);
     values[context.rank] = local;
-    control->allGather(values.data(), sizeof(T));
+    exchange(values.data(), sizeof(T));
     return values;
   }
   void agree(bool ok, char const* error) {
@@ -287,7 +311,7 @@ struct State {
     local.grouped = groupDepth != 0;
     local.captured = capture != cudaStreamCaptureStatusNone;
     votes[context.rank] = local;
-    control->allGather(votes.data(), sizeof(Vote));
+    exchange(votes.data(), sizeof(Vote));
     if (aborted) throw std::logic_error("prepared communicator aborted");
     for (int r = 0; r < context.ranks; ++r)
       if (votes[r].grouped != local.grouped ||
@@ -415,7 +439,7 @@ struct State {
                     result->configurationIdentity();
       agree(matched, "ABI direct configuration differs from qualified plan");
     }
-    control->barrier();
+    barrier();
     return result;
   }
   void synchronize() {
@@ -495,7 +519,7 @@ void State::qualify() {
       for (int iteration = 0; iteration < 5; ++iteration, ++seed) {
         probe.initialize(seed);
         cudaCheck(cudaStreamSynchronize(probe.stream));
-        control->barrier();
+        barrier();
         auto start = std::chrono::steady_clock::now();
         if (candidate) {
           api().check(abiCall(*this, e.request, probe.input(), probe.output(),
@@ -542,7 +566,7 @@ void State::qualify() {
       candidateCorrect &= block(true);
       trial = SIZE_MAX;
       executors.clear();
-      control->barrier();
+      barrier();
       if (!block(false))
         throw std::runtime_error(
             "native ABI baseline failed after candidate retirement");
@@ -775,7 +799,7 @@ ncclResult_t ucclLiteNcclPrepare(ncclComm_t comm, ucclLiteUniqueId const* id,
     if (groupDepth || !comm || !id || !o || o->version != 1 ||
         o->structSize != sizeof(*o) || !o->nativeLibrary ||
         !o->configurationIdentity || !count || count > 1024 || !requests ||
-        (o->flags & ~255u))
+        (o->flags & ~1023u))
       throw std::invalid_argument("invalid prepared NCCL ABI configuration");
     if (abortedPreparedProcess)
       throw std::logic_error(
@@ -822,9 +846,7 @@ ncclResult_t ucclLiteNcclPrepare(ncclComm_t comm, ucclLiteUniqueId const* id,
       registry.emplace(comm, state);
     }
     try {
-      state->control =
-          std::make_shared<mscclpp::TcpBootstrap>(context.rank, context.ranks);
-      state->control->initialize(bootstrap, 120);
+      state->initialize(bootstrap);
       struct Description {
         size_t count, capacity;
         int dtype, flags;
@@ -856,9 +878,19 @@ ncclResult_t ucclLiteNcclPrepare(ncclComm_t comm, ucclLiteUniqueId const* id,
       {
         Internal scope;
         ShardPreparationOptions shards;
+        if (o->flags & UCCL_LITE_PEER_PACKET_ONLY) {
+          if (o->flags & UCCL_LITE_PEER_SHARDS_ONLY)
+            throw std::invalid_argument("conflicting peer family restrictions");
+          options.allowPeerDirect = options.allowPeerTree = options.allowHost =
+              options.allowNetwork = false;
+          shards.enabled = false;
+        }
         if (o->flags & UCCL_LITE_ALLOW_REASSOCIATE)
           shards.reductionOrder = ReductionOrder::Reassociate;
-        PreparedRuntime core(coreContext, options, shards);
+        PreparationPolicy policy;
+        if (o->flags & UCCL_LITE_CALIBRATE)
+          policy.mode = PreparationMode::Calibrate;
+        PreparedRuntime core(coreContext, options, shards, policy);
         std::vector<size_t> corePlans;
         for (size_t i = 0; i < count; ++i) {
           auto const& r = requests[i];
@@ -960,7 +992,7 @@ ncclResult_t ucclLiteNcclRelease(ncclComm_t comm) {
     if (groupDepth) throw std::logic_error("release inside group");
     auto s = lookup(comm);
     if (!s) throw std::invalid_argument("communicator not prepared");
-    s->control->barrier();
+    s->barrier();
     s->retire();
     return ncclSuccess;
   });

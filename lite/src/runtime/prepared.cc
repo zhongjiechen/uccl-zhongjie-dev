@@ -1,4 +1,6 @@
 #include "uccl_lite/runtime/prepared.hpp"
+#include "uccl_lite/bootstrap/control.hpp"
+#include "uccl_lite/cuda_device_info.hpp"
 #include "uccl_lite/runtime/prepared_local.hpp"
 #include "uccl_lite/runtime/prepared_network.hpp"
 #include <mscclpp/core.hpp>
@@ -10,10 +12,13 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
+#include <ifaddrs.h>
+#include <sys/random.h>
 #include <unistd.h>
 
 namespace uccl_lite::runtime {
 namespace {
+constexpr char controlMagic[16] = "UCCL-control-v1";
 void check(cudaError_t status) {
   if (status != cudaSuccess)
     throw std::runtime_error(cudaGetErrorString(status));
@@ -61,6 +66,11 @@ PreparedSelection report(LocalSelection const& s,
   result.executorIdentity = s.executorIdentity;
   result.baselineIdentity = s.fallbackIdentity;
   result.reason = s.reason;
+  result.fromCache =
+      s.reason ==
+      "online prepare: exact validated evidence reused; no calibration";
+  if (result.fromCache)
+    result.cacheStatus = "exact offline validation evidence";
   auto const& legacy = shards.legacy ? *shards.legacy : s;
   for (size_t i = 0; i < kLocalAlternatives.size(); ++i) {
     CandidateEvidence c;
@@ -193,7 +203,9 @@ class PreparedRuntime::Impl {
   RuntimeContext context;
   PreparationOptions options;
   ShardPreparationOptions shardOptions;
+  PreparationPolicy preparationPolicy;
   std::shared_ptr<mscclpp::TcpBootstrap> control;
+  std::unique_ptr<bootstrap::HostControl> hostControl;
   std::unique_ptr<PreparedLocalRuntime> local;
   std::unique_ptr<PreparedNetworkRuntime> distributed;
   RuntimePlacement placement;
@@ -213,8 +225,15 @@ class PreparedRuntime::Impl {
   };
   std::vector<Plan> plans;
   std::vector<Graph> graphs;
-  Impl(RuntimeContext c, PreparationOptions o, ShardPreparationOptions shards)
-      : context(c), options(std::move(o)), shardOptions(shards) {
+  Impl(RuntimeContext c, PreparationOptions o, ShardPreparationOptions shards,
+       PreparationPolicy policy)
+      : context(c),
+        options(std::move(o)),
+        shardOptions(shards),
+        preparationPolicy(std::move(policy)) {
+    if (preparationPolicy.evidenceDirectory.empty())
+      if (auto directory = std::getenv("UCCL_LITE_PLAN_CACHE"))
+        preparationPolicy.evidenceDirectory = directory;
     if (c.ranks < 1 || c.ranks > 32 || c.rank < 0 || c.rank >= c.ranks ||
         c.device < 0 || !c.capacity || c.capacity > (1UL << 30))
       throw std::invalid_argument("invalid runtime participant context");
@@ -236,8 +255,12 @@ class PreparedRuntime::Impl {
   template <class T>
   std::vector<T> gather(T const& item) {
     std::vector<T> result(context.ranks);
-    result[context.rank] = item;
-    control->allGather(result.data(), sizeof(T));
+    if (hostControl) {
+      hostControl->allGather(&item, result.data(), sizeof(T));
+    } else {
+      result[context.rank] = item;
+      control->allGather(result.data(), sizeof(T));
+    }
     return result;
   }
   void agreed(bool ready, char const* message) {
@@ -290,21 +313,32 @@ class PreparedRuntime::Impl {
            (!l.inPlace || legal);
   }
   void begin(int operation, std::string const& request, bool ready) {
-    if (!control) {
-      control =
-          std::make_shared<mscclpp::TcpBootstrap>(context.rank, context.ranks);
-      control->initialize(context.id, 120);
+    if (!control && !hostControl) {
+      if (!std::memcmp(context.id.data(), controlMagic, sizeof(controlMagic))) {
+        char address[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, context.id.data() + sizeof(controlMagic),
+                       address, sizeof(address)))
+          throw std::invalid_argument("invalid runtime control address");
+        hostControl = std::make_unique<bootstrap::HostControl>(
+            address, context.id.data(), context.id.size(), context.rank,
+            context.ranks, 120000);
+      } else {
+        control = std::make_shared<mscclpp::TcpBootstrap>(context.rank,
+                                                          context.ranks);
+        control->initialize(context.id, 120);
+      }
     }
     std::ostringstream policy, state;
-    policy << shardOptions.enabled << ":" << int(shardOptions.reductionOrder)
-           << ":" << shardOptions.maxChannels << ":"
-           << shardOptions.maxCandidates << ":" << int(options.dtype) << ':'
-           << options.fallbackOnly << ':' << options.allowPeer << ':'
-           << options.allowHost << ':' << options.allowPeerPacket << ':'
-           << options.allowNetwork << ':' << options.allowPeerDirect << ':'
-           << options.allowPeerTree << ':' << options.probeResources << ':'
-           << options.hardwareProfile << ':' << options.networkPlanCache << ':'
-           << options.fallback.identity;
+    policy << int(preparationPolicy.mode) << ':'
+           << preparationPolicy.evidenceDirectory << ':' << shardOptions.enabled
+           << ":" << int(shardOptions.reductionOrder) << ":"
+           << shardOptions.maxChannels << ":" << shardOptions.maxCandidates
+           << ":" << int(options.dtype) << ':' << options.fallbackOnly << ':'
+           << options.allowPeer << ':' << options.allowHost << ':'
+           << options.allowPeerPacket << ':' << options.allowNetwork << ':'
+           << options.allowPeerDirect << ':' << options.allowPeerTree << ':'
+           << options.probeResources << ':' << options.hardwareProfile << ':'
+           << options.networkPlanCache << ':' << options.fallback.identity;
     for (auto p : shardOptions.localProtocols) policy << ":protocol=" << int(p);
     for (auto p : shardOptions.localStoragePolicies)
       policy << ":storage=" << int(p);
@@ -333,6 +367,12 @@ class PreparedRuntime::Impl {
             "runtime operation/request/policy/idle consensus failed");
   }
   void discover() {
+    // The rank/device view is immutable for this communicator. The child
+    // selector still checks current device, idle state and mutable process
+    // placement/configuration before using its topology snapshot.
+    if (preparationPolicy.mode == PreparationMode::Online &&
+        !fingerprint.empty())
+      return;
     struct Participant {
       int ready = 1, device, pid;
       uint64_t baseline;
@@ -346,9 +386,8 @@ class PreparedRuntime::Impl {
       check(cudaDeviceSynchronize());
       if (gethostname(item.host, sizeof(item.host) - 1))
         throw std::runtime_error("host identity unavailable");
-      cudaDeviceProp property{};
-      check(cudaGetDeviceProperties(&property, context.device));
-      std::memcpy(item.gpu, property.uuid.bytes, 16);
+      auto uuid = device_info::uuid(context.device);
+      std::memcpy(item.gpu, uuid.bytes, 16);
     } catch (...) {
       item.ready = 0;
     }
@@ -374,10 +413,9 @@ class PreparedRuntime::Impl {
       int count;
       check(cudaGetDeviceCount(&count));
       for (int device = 0; device < count; ++device) {
-        cudaDeviceProp property{};
-        check(cudaGetDeviceProperties(&property, device));
+        auto uuid = device_info::uuid(device);
         for (int r : hosts[item.host])
-          if (!std::memcmp(property.uuid.bytes, participants[r].gpu, 16))
+          if (!std::memcmp(uuid.bytes, participants[r].gpu, 16))
             view.devices[r] = device;
       }
       for (int r : hosts[item.host]) view.complete &= view.devices[r] >= 0;
@@ -455,8 +493,8 @@ class PreparedRuntime::Impl {
         o.allowPeerTree = options.allowPeerTree;
         o.probeResources = options.probeResources;
         o.hardwareProfile = options.hardwareProfile;
-        localCandidate =
-            std::make_unique<PreparedLocalRuntime>(c, o, shardOptions);
+        localCandidate = std::make_unique<PreparedLocalRuntime>(
+            c, o, shardOptions, preparationPolicy);
       } else {
         NetworkPreparationOptions o;
         o.dtype = options.dtype;
@@ -466,8 +504,8 @@ class PreparedRuntime::Impl {
             options.allowNetwork && found.domain == RuntimeDomain::Distributed;
         o.probeResources = options.probeResources;
         o.planCache = options.networkPlanCache;
-        distributedCandidate =
-            std::make_unique<PreparedNetworkRuntime>(c, o, shardOptions);
+        distributedCandidate = std::make_unique<PreparedNetworkRuntime>(
+            c, o, shardOptions, preparationPolicy);
       }
       check(cudaEventCreateWithFlags(&event, cudaEventDisableTiming));
     } catch (...) {
@@ -524,11 +562,44 @@ class PreparedRuntime::Impl {
 NetworkId PreparedRuntime::createUniqueId() {
   return PreparedNetworkRuntime::createUniqueId();
 }
+NetworkId PreparedRuntime::createControlId() {
+  auto interface = std::getenv("MSCCLPP_SOCKET_IFNAME");
+  if (!interface || !*interface) return createUniqueId();
+  if (*interface == '=') ++interface;
+  ifaddrs* interfaces = nullptr;
+  if (getifaddrs(&interfaces)) return createUniqueId();
+  std::optional<in_addr> address;
+  for (auto item = interfaces; item; item = item->ifa_next)
+    if (item->ifa_addr && item->ifa_addr->sa_family == AF_INET &&
+        !std::strcmp(item->ifa_name, interface)) {
+      address = reinterpret_cast<sockaddr_in*>(item->ifa_addr)->sin_addr;
+      break;
+    }
+  freeifaddrs(interfaces);
+  // Complex interface selectors and IPv6 keep the existing bootstrap path.
+  if (!address) return createUniqueId();
+  NetworkId id{};
+  size_t offset = 0;
+  while (offset < id.size()) {
+    auto n = getrandom(id.data() + offset, id.size() - offset, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) throw std::runtime_error("runtime control entropy unavailable");
+    offset += size_t(n);
+  }
+  std::memcpy(id.data(), controlMagic, sizeof(controlMagic));
+  std::memcpy(id.data() + sizeof(controlMagic), &*address, sizeof(*address));
+  return id;
+}
 PreparedRuntime::PreparedRuntime(RuntimeContext c, PreparationOptions o)
     : PreparedRuntime(c, std::move(o), {}) {}
 PreparedRuntime::PreparedRuntime(RuntimeContext c, PreparationOptions o,
                                  ShardPreparationOptions shards)
-    : impl_(std::make_unique<Impl>(c, std::move(o), shards)) {}
+    : PreparedRuntime(c, std::move(o), shards, {}) {}
+PreparedRuntime::PreparedRuntime(RuntimeContext c, PreparationOptions o,
+                                 ShardPreparationOptions shards,
+                                 PreparationPolicy policy)
+    : impl_(
+          std::make_unique<Impl>(c, std::move(o), shards, std::move(policy))) {}
 PreparedRuntime::~PreparedRuntime() = default;
 size_t PreparedRuntime::prepare(CollectiveRequest const& request) {
   auto& s = *impl_;

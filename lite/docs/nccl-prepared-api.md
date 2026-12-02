@@ -12,8 +12,10 @@ its common native initialization/configuration identity, capacity and dtype.
 Rank, device and size are read from that native communicator. Host ownership,
 GPU UUIDs, visibility, NUMA groups and candidate eligibility are discovered by
 the core. Applications do not select a machine-specific library or provider.
-The default resource-probing flag also enables [automatic calibration of an
-absent network profile](prepared-network-runtime.md#resource-calibration) during eligible prepare.
+The default path consumes [offline preparation evidence](online-preparation.md)
+and retains NCCL on a miss. Explicit `UCCL_LITE_CALIBRATE` sessions can use the
+resource-probing flag for [automatic calibration of an absent network
+profile](prepared-network-runtime.md#resource-calibration).
 Candidate diagnostics expose its identity, timing scopes and path/cohort counts.
 `UCCL_LITE_NETWORK_PLAN_CACHE` optionally enables [persistent network plans](prepared-network-runtime.md#plan-cache).
 Reports separate `from_cache` and the original qualification samples from fresh
@@ -89,10 +91,12 @@ transparent ABI forwarding or automatic group tracking.
 size, including NUL. A short buffer is untouched and returns the required size.
 The report includes the exact request, dtype, rank layouts, participants,
 selected backend, decision reason, topology/executor/baseline identities and
-all paired candidate and native samples. Diagnostics do not initialize GPU
+all paired candidate and native samples during calibration. Online reports
+identify cache reuse and retain the stored winner's samples. Diagnostics do not initialize GPU
 resources. Domain codes are local=0, distributed=1, caller-only=2; backend codes
 are caller=0, peer=1, host=2, peer-packet=3, network-hierarchy=4,
-peer-tree=5 and direct-exchange=6. Distributed reports include both candidates,
+peer-tree=5, direct-exchange=6, planned-peer=7 and planned-distributed=8.
+Distributed calibration reports include both candidates,
 per-rank direct configuration identities and optional final-pool timing arrays;
 see [distributed candidate selection](prepared-network-runtime.md#qualification).
 The [source-ordered peer tree](peer-tree-runtime.md) uses backend code 5 and

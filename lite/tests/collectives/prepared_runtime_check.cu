@@ -276,7 +276,8 @@ void run(int rank, int ranks, int localRank, int localRanks, int hosts,
       shardPolicy.peerMask = sameNumaPeerConstraint(device, ranks);
       shardPolicy.maxCandidates = 9;
     }
-    PreparedRuntime runtime(context, options, shardPolicy);
+    PreparedRuntime runtime(context, options, shardPolicy,
+                            {PreparationMode::Calibrate, {}});
     CollectiveRequest invalid{
         NetworkOperation::AllReduce, 64,
         std::vector<RankBufferLayout>(ranks, {false, unsigned(sizeof(Bits))})};

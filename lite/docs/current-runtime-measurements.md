@@ -1,5 +1,9 @@
 # Current runtime: fresh public-API measurements
 
+The subsequent [online preparation change](online-preparation.md) separates
+explicit calibration from default prepare. Its startup measurements belong to
+`build/prepare-latency-20261202/` and are not merged into the campaigns below.
+
 The first campaign measures runtime commit
 `a6c5c5d0d2cf3589dd924c6a40795d8aeaedb173`. It does not use archived figure
 inputs or substitute prepare-time candidate samples for application-call timing.
@@ -21,6 +25,14 @@ Measurements after that fix use a separate run directory and new source/binary
 identity. The original 93 points and the diagnostic are not merged into the
 fixed-version curve. The runtime's default LL16 pull trials also incur large
 prepare costs; those costs are reported rather than silently pruning candidates.
+
+The follow-up campaign stopped with 114 complete points through 256 MiB.
+Its local 512-MiB AR prepare timeout was independently reproduced: rank zero's
+shard catalogue compilation and estimation exceeds the 120-second control
+broadcast deadline. See the [diagnosis](current-runtime-timeout-diagnosis.md)
+for stacks and a separate 216.5-second catalogue profile. That profile is
+diagnostic evidence, not a collective performance result. No repair or resumed
+sweep is included in that investigation.
 
 The two available configurations are one host with four L4s and two hosts with
 four L4s each (`mibura-sky-test-02` and `mibura-sky-test-01`, SSH alias `l40`).

@@ -1,5 +1,6 @@
 #include "uccl_lite/bootstrap/control.hpp"
 #include "uccl_lite/collectives/peer_packet.hpp"
+#include "uccl_lite/cuda_device_info.hpp"
 #include "uccl_lite/local_plan.hpp"
 #include "uccl_lite/runtime/collective_backend.hpp"
 #include "uccl_lite/topology.hpp"
@@ -35,6 +36,8 @@ __global__ void permute(uint32_t const* input, uint32_t* output, size_t count,
 }
 class Adapter : public CollectiveBackend {
   BackendContext context_;
+  Topology topology_;
+  unsigned operations_ = 7;
   std::unique_ptr<PeerPacketCollectives> executor_;
   RankOrder order_{};
   bool remap_ = false, recorded_ = false;
@@ -43,7 +46,8 @@ class Adapter : public CollectiveBackend {
   cudaStream_t last_ = nullptr;
 
  public:
-  explicit Adapter(BackendContext const& c) : context_(c) {}
+  Adapter(BackendContext const& c, Topology topology)
+      : context_(c), topology_(std::move(topology)) {}
   ~Adapter() {
     int previous = -1;
     cudaGetDevice(&previous);
@@ -60,12 +64,13 @@ class Adapter : public CollectiveBackend {
     if (context_.ranks != 4 || context_.rank < 0 || context_.rank >= 4)
       throw std::invalid_argument(
           "peer packet requires four participating ranks");
-    bootstrap::HostControl control("127.0.0.1", context_.id.data(),
-                                   context_.id.size(), context_.rank, 4,
-                                   120000);
+    auto control = std::make_shared<bootstrap::HostControl>(
+        "127.0.0.1", context_.id.data(), context_.id.size(), context_.rank, 4,
+        120000);
     struct Wire {
       int valid = 1, device = -1;
       size_t capacity = 0;
+      unsigned operations = 7;
       std::array<int, 4> devices{}, order{};
       std::array<int, 2> nodes{};
       std::array<std::array<char, 16>, 4> uuids{};
@@ -76,11 +81,26 @@ class Adapter : public CollectiveBackend {
           context_.localDevices[context_.rank] != context_.device ||
           !context_.capacity || context_.capacity > (1UL << 30))
         throw std::invalid_argument("peer packet participant metadata invalid");
+      if (!context_.requests.empty()) {
+        operations_ = 0;
+        for (auto const& request : context_.requests) {
+          int op = int(request.operation);
+          if (op < 1 || op > 3)
+            throw std::invalid_argument(
+                "invalid peer packet prepared operation");
+          operations_ |= 1u << (op - 1);
+        }
+      }
+      local.operations = operations_;
       check(cudaGetDevice(&local.device));
       if (local.device != context_.device)
         throw std::invalid_argument("peer packet current device mismatch");
       check(cudaDeviceSynchronize());
-      auto topology = inspectTopology(context_.localDevices);
+      auto topology = topology_.devices.empty()
+                          ? inspectTopology(context_.localDevices)
+                          : topology_;
+      if (topology.devices != context_.localDevices)
+        throw std::invalid_argument("peer packet discovery snapshot mismatch");
       Workload probe{Collective::AllReduce, ScalarType::Float32, 128, false, 4};
       if (!peerPacketEligible(topology, probe))
         throw std::invalid_argument(
@@ -96,9 +116,8 @@ class Adapter : public CollectiveBackend {
       for (int i = 0; i < 4; ++i) {
         if (order[i] == context_.rank) executionRank = i;
         remap_ |= order[i] != i;
-        cudaDeviceProp property{};
-        check(cudaGetDeviceProperties(&property, local.devices[i]));
-        std::memcpy(local.uuids[i].data(), property.uuid.bytes, 16);
+        auto uuid = device_info::uuid(local.devices[i]);
+        std::memcpy(local.uuids[i].data(), uuid.bytes, 16);
       }
     } catch (std::exception const& error) {
       local.valid = 0;
@@ -106,34 +125,34 @@ class Adapter : public CollectiveBackend {
                    error.what());
     }
     std::array<Wire, 4> votes;
-    control.allGather(&local, votes.data(), sizeof(Wire));
+    control->allGather(&local, votes.data(), sizeof(Wire));
     for (int rank = 0; rank < 4; ++rank) {
       auto const& v = votes[rank];
       if (!v.valid || !local.valid || v.device != local.devices[rank] ||
           v.devices != local.devices || v.order != local.order ||
           v.nodes != local.nodes || v.uuids != local.uuids ||
-          v.capacity != local.capacity)
+          v.capacity != local.capacity || v.operations != local.operations)
         throw std::invalid_argument("peer packet placement consensus failed");
     }
     int ready = 1;
     try {
       if (remap_) {
-        check(cudaMalloc(&input_, context_.capacity));
-        check(cudaMalloc(&output_, context_.capacity));
+        if (operations_ & 2u) check(cudaMalloc(&input_, context_.capacity));
+        if (operations_ & 1u) check(cudaMalloc(&output_, context_.capacity));
         check(cudaEventCreateWithFlags(&done_, cudaEventDisableTiming));
       }
     } catch (...) {
       ready = 0;
     }
     std::array<int, 4> allocations;
-    control.allGather(&ready, allocations.data(), sizeof(int));
+    control->allGather(&ready, allocations.data(), sizeof(int));
     if (std::find(allocations.begin(), allocations.end(), 0) !=
         allocations.end())
       throw std::runtime_error("peer packet permutation allocation failed");
     executor_ = std::make_unique<PeerPacketCollectives>(
         context_.id, executionRank, context_.device, context_.rail,
         context_.capacity, local.nodes);
-    executor_->prepare();
+    executor_->prepare(control, local.order, operations_);
     std::fprintf(stderr,
                  "UCCL Lite peer packet placement: rank=%d execution_rank=%d "
                  "order=%d,%d,%d,%d numa=%d,%d remap=%d\n",
@@ -146,8 +165,9 @@ class Adapter : public CollectiveBackend {
     if (!initialized()) throw std::logic_error("peer packet is not prepared");
     int operation = int(op), device;
     size_t scale = operation == 3 ? 4 : 16;
-    if (operation < 1 || operation > 3 || !input || !output || !count ||
-        count > context_.capacity / scale || (count * scale) % 128 ||
+    if (operation < 1 || operation > 3 ||
+        !(operations_ & (1u << (operation - 1))) || !input || !output ||
+        !count || count > context_.capacity / scale || (count * scale) % 128 ||
         (reinterpret_cast<uintptr_t>(input) % 4) ||
         (reinterpret_cast<uintptr_t>(output) % 4))
       throw std::invalid_argument("peer packet extent/alignment unsupported");
@@ -197,6 +217,9 @@ class Adapter : public CollectiveBackend {
 };
 }  // namespace
 BackendRegistration peerPacketBackend() {
+  return peerPacketBackend(Topology{});
+}
+BackendRegistration peerPacketBackend(Topology topology) {
   return {{"peer-packet",
            "UCCL_LITE_MSCCLPP_LOCAL_STRICT_V1",
            {4},
@@ -204,6 +227,8 @@ BackendRegistration peerPacketBackend() {
            true,
            true},
           [] { return PeerPacketCollectives::createUniqueId(); },
-          [](BackendContext const& c) { return std::make_unique<Adapter>(c); }};
+          [topology = std::move(topology)](BackendContext const& c) {
+            return std::make_unique<Adapter>(c, topology);
+          }};
 }
 }  // namespace uccl_lite::runtime

@@ -2,6 +2,7 @@
 #include "network_probe.hpp"
 #include "rank_permutation.hpp"
 #include "uccl_lite/collectives.h"
+#include "uccl_lite/cuda_device_info.hpp"
 #include "uccl_lite/local_plan.hpp"
 #include "uccl_lite/network_plan.hpp"
 #include "uccl_lite/runtime/collective_backend.hpp"
@@ -206,10 +207,8 @@ RankMapping planRanks(BackendContext const& context,
     local.nodes = {topology.numaNodes[order[0]], topology.numaNodes[order[2]]};
     local.capacity = context.capacity;
     for (int i = 0; i < 4; ++i) {
-      cudaDeviceProp property{};
-      if (cudaGetDeviceProperties(&property, local.devices[i]) != cudaSuccess)
-        throw std::runtime_error("network GPU identity unavailable");
-      std::memcpy(local.uuids[i].data(), property.uuid.bytes, 16);
+      auto uuid = device_info::uuid(local.devices[i]);
+      std::memcpy(local.uuids[i].data(), uuid.bytes, 16);
     }
     if (gethostname(local.host, sizeof(local.host) - 1))
       throw std::runtime_error("network host identity unavailable");
@@ -369,13 +368,11 @@ int selectRail(BackendContext const& context, mscclpp::Bootstrap& bootstrap,
       record.endpoint.host = {host, topology.hardwareIdentity,
                               networkTransportIdentity()};
       record.endpoint.device = context.device;
-      cudaDeviceProp property{};
-      if (cudaGetDeviceProperties(&property, context.device) != cudaSuccess)
-        throw std::runtime_error("network GPU identity unavailable");
+      auto identity = device_info::uuid(context.device);
       char uuid[33]{};
       for (int i = 0; i < 16; ++i)
         std::snprintf(uuid + 2 * i, 3, "%02x",
-                      static_cast<unsigned char>(property.uuid.bytes[i]));
+                      static_cast<unsigned char>(identity.bytes[i]));
       record.endpoint.gpu = uuid;
       if (!vote.explicitRail)
         record.endpoint.candidates =
@@ -527,12 +524,14 @@ int selectRail(BackendContext const& context, mscclpp::Bootstrap& bootstrap,
 class Adapter : public CollectiveBackend {
   BackendContext context_;
   std::shared_ptr<NetworkProfile const> calibration_;
+  std::shared_ptr<mscclpp::TcpBootstrap> bootstrap_;
   std::unique_ptr<NetworkCollectives> executor_;
   RankMapping mapping_;
   void *input_ = nullptr, *output_ = nullptr;
   cudaEvent_t done_ = nullptr;
   cudaStream_t last_ = nullptr;
   bool recorded_ = false;
+  int preparedRail_ = -1;
   static void check(cudaError_t status) {
     if (status != cudaSuccess)
       throw std::runtime_error(cudaGetErrorString(status));
@@ -540,8 +539,11 @@ class Adapter : public CollectiveBackend {
 
  public:
   explicit Adapter(BackendContext const& context,
-                   std::shared_ptr<NetworkProfile const> calibration = {})
-      : context_(context), calibration_(std::move(calibration)) {}
+                   std::shared_ptr<NetworkProfile const> calibration = {},
+                   std::shared_ptr<mscclpp::TcpBootstrap> control = {})
+      : context_(context),
+        calibration_(std::move(calibration)),
+        bootstrap_(std::move(control)) {}
   ~Adapter() {
     int previous = -1;
     cudaGetDevice(&previous);
@@ -558,9 +560,14 @@ class Adapter : public CollectiveBackend {
     if (context_.ranks != 8 || context_.localDevices.size() != 4)
       throw std::invalid_argument(
           "network hierarchy requires its registered {4,4} layout");
-    auto bootstrap =
-        std::make_shared<mscclpp::TcpBootstrap>(context_.rank, context_.ranks);
-    bootstrap->initialize(context_.id, 120);
+    if (!bootstrap_) {
+      bootstrap_ = std::make_shared<mscclpp::TcpBootstrap>(context_.rank,
+                                                           context_.ranks);
+      bootstrap_->initialize(context_.id, 120);
+    }
+    // Keep logical control alive when switching to execution-rank control.
+    // Destroying a bootstrap here also stops MSCCL++'s shared IPC service.
+    auto bootstrap = bootstrap_;
     mapping_ = planRanks(context_, *bootstrap);
     int rail = selectRail(context_, *bootstrap, mapping_, calibration_);
     NetworkId executionId = context_.id;
@@ -593,6 +600,7 @@ class Adapter : public CollectiveBackend {
         context_.capacity, mapping_.nodes);
     executor->prepare(bootstrap);
     executor_ = std::move(executor);
+    preparedRail_ = rail;
     std::ostringstream order;
     for (int rank : mapping_.order) order << rank << ',';
     std::fprintf(stderr,
@@ -647,6 +655,13 @@ class Adapter : public CollectiveBackend {
   bool initialized() const override {
     return executor_ && executor_->initialized();
   }
+  std::string configurationIdentity() const override {
+    if (!executor_) return {};
+    std::ostringstream out;
+    out << "network-hierarchy-v1;rail=" << preparedRail_ << ";order=";
+    for (int rank : mapping_.order) out << rank << ',';
+    return out.str();
+  }
   bool idle() const override {
     return (!recorded_ || cudaEventQuery(done_) == cudaSuccess) &&
            (!executor_ || executor_->idle());
@@ -667,6 +682,13 @@ std::unique_ptr<CollectiveBackend> preparedNetworkBackend(
     BackendContext const& context,
     std::shared_ptr<NetworkProfile const> calibration) {
   return std::make_unique<Adapter>(context, std::move(calibration));
+}
+std::unique_ptr<CollectiveBackend> preparedNetworkBackend(
+    BackendContext const& context,
+    std::shared_ptr<NetworkProfile const> calibration,
+    std::shared_ptr<mscclpp::TcpBootstrap> control) {
+  return std::make_unique<Adapter>(context, std::move(calibration),
+                                   std::move(control));
 }
 BackendRegistration networkHierarchyBackend() {
   return {{"network-hierarchy",
